@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Auto-tag releases from merged PRs.
 #
-# Finds the last tag, reads the squash-merged PR titles since then, and
+# Finds the last tag, reads the merged PR titles since then, and
 # creates the next SemVer tag: feat -> minor, anything else -> patch,
 # a breaking change (type! or BREAKING CHANGE) -> major. Weeks with no
 # merged PRs tag nothing. The tag push triggers .github/workflows/release.yml.
@@ -25,18 +25,27 @@ last_tag() {
 	git -C "$REPO_ROOT" describe --tags --abbrev=0 2>/dev/null || true
 }
 
-# pr_subjects <tag> prints the squash-merged PR titles since <tag>
-# (one per line). Squash merges land as "<title> (#N)"; anything without
-# that suffix is a direct push, not a merged PR, and is ignored.
+# pr_subjects <tag> prints the merged PR titles since <tag> (one per line),
+# from both merge styles GitHub offers:
+#   - Squash merges land as "<title> (#N)".
+#   - Merge commits land as "Merge pull request #N from ..." with the PR
+#     title as the first line of the commit body.
+# Anything else is ignored: a direct push, or a rebase merge whose subjects
+# carry no PR number.
 # With an empty tag, all of history is in range.
-# Title-only: --format=%s reads the squash subject, so a BREAKING CHANGE
-# note that lives in the commit body is not seen.
+# Title-only: only the PR title is classified, so a BREAKING CHANGE note
+# that lives in the PR body is not seen.
 pr_subjects() {
 	local range="HEAD"
 	if [[ -n "$1" ]]; then
 		range="$1..HEAD"
 	fi
 	git -C "$REPO_ROOT" log "$range" --format=%s | grep -E '\(#[0-9]+\)$' || true
+	git -C "$REPO_ROOT" log "$range" --merges --format=%B | awk '
+		/^Merge pull request #[0-9]+ from / { want=1; next }
+		want && /^$/ { next }
+		want { print; want=0 }
+	' || true
 }
 
 # next_version <base> <subjects...> prints the next version (without the
