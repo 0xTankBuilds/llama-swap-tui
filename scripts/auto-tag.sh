@@ -29,23 +29,33 @@ last_tag() {
 # from both merge styles GitHub offers:
 #   - Squash merges land as "<title> (#N)".
 #   - Merge commits land as "Merge pull request #N from ..." with the PR
-#     title as the first line of the commit body.
+#     title as the first non-blank line of the commit body.
 # Anything else is ignored: a direct push, or a rebase merge whose subjects
 # carry no PR number.
 # With an empty tag, all of history is in range.
 # Title-only: only the PR title is classified, so a BREAKING CHANGE note
-# that lives in the PR body is not seen.
+# that lives in the PR body is not seen. The merge header is matched
+# against the commit subject only, so a "Merge pull request" line quoted
+# inside a body can never be mistaken for another merge.
 pr_subjects() {
 	local range="HEAD"
 	if [[ -n "$1" ]]; then
 		range="$1..HEAD"
 	fi
 	git -C "$REPO_ROOT" log "$range" --format=%s | grep -E '\(#[0-9]+\)$' || true
-	git -C "$REPO_ROOT" log "$range" --merges --format=%B | awk '
-		/^Merge pull request #[0-9]+ from / { want=1; next }
-		want && /^$/ { next }
-		want { print; want=0 }
-	' || true
+	local merge_re='^Merge pull request #[0-9]+ from '
+	local sha subject line
+	while read -r sha subject; do
+		if [[ "$subject" =~ $merge_re ]]; then
+			while IFS= read -r line; do
+				if [[ -n "$line" ]]; then
+					echo "$line"
+					break
+				fi
+			done < <(git -C "$REPO_ROOT" show -s --format=%b "$sha")
+		fi
+	done < <(git -C "$REPO_ROOT" log "$range" --merges --format='%H %s')
+	return 0
 }
 
 # next_version <base> <subjects...> prints the next version (without the
