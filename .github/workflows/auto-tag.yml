@@ -2,7 +2,7 @@ name: auto-tag
 
 # Weekly releases: every Sunday afternoon (HKT), tag the next version from the PRs
 # merged since the last tag, and let the release workflow publish it.
-# Bump rules (from squash-merged PR titles): feat -> minor, anything else
+# Bump rules (from merged PR titles): feat -> minor, anything else
 # -> patch, a breaking change (type! or BREAKING CHANGE) -> major.
 # Weeks with no merged PRs tag nothing.
 "on":
