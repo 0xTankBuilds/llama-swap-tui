@@ -98,7 +98,7 @@ func TestSSEClientReconnectsAfterTransportError(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
+	defer func() { _ = ln.Close() }()
 
 	var conns atomic.Int32
 	accepted := make(chan struct{}, 4)
@@ -111,9 +111,13 @@ func TestSSEClientReconnectsAfterTransportError(t *testing.T) {
 			n := conns.Add(1)
 			accepted <- struct{}{}
 			go func(conn net.Conn, n int32) {
-				defer conn.Close()
-				io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n")
-				io.WriteString(conn, "data: {\"type\":\"uiConfig\",\"data\":\"{}\"}\n\n")
+				defer func() { _ = conn.Close() }()
+				if _, err := io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"); err != nil {
+					return
+				}
+				if _, err := io.WriteString(conn, "data: {\"type\":\"uiConfig\",\"data\":\"{}\"}\n\n"); err != nil {
+					return
+				}
 				if n == 1 {
 					// Let the client receive the event, then reset the
 					// connection (unread-then-RST) instead of a clean EOF.

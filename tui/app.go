@@ -768,11 +768,14 @@ func (m *Model) applyPerformance(resp api.PerformanceResponse) {
 		return
 	}
 	var lastSys, lastGpu time.Time
-	if n := len(resp.SysStats); n > 0 {
+	// Same disabled guard as the series branch: a 503 can still carry legacy
+	// snapshot fields in its body, and those readings must not flow back
+	// into the model after the disable cleared them.
+	if n := len(resp.SysStats); n > 0 && !m.perfDisabled {
 		m.sysStat = &resp.SysStats[n-1]
 		lastSys = parsePerfTime(resp.SysStats[n-1].Timestamp)
 	}
-	if len(resp.GpuStats) > 0 {
+	if len(resp.GpuStats) > 0 && !m.perfDisabled {
 		if m.gpuStats == nil {
 			m.gpuStats = make(map[int]*api.GpuStat)
 		}

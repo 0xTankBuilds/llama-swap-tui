@@ -390,3 +390,34 @@ func TestPerfBarsClampAfterTotalOnlyPoll(t *testing.T) {
 		t.Error("GPU card missing after skewed totals")
 	}
 }
+
+// TestPerformanceDisabledLegacyBodyDoesNotReseed guards the disabled guard on
+// the legacy merge: a 503 body can still carry gpu_stats/sys_stats (an older
+// server serving stale snapshots while reporting monitoring off). The clear
+// on disable must not be undone by the very response that disabled it.
+func TestPerformanceDisabledLegacyBodyDoesNotReseed(t *testing.T) {
+	m := NewModel(api.NewClient("http://unused", http.Header{}), "test")
+
+	// Enabled legacy server seeds stats (no enabled field = legacy).
+	m.applyPerformance(api.PerformanceResponse{
+		SysStats: []api.SysStat{{Timestamp: "2026-11-11T08:00:00Z", MemTotalMB: 100}},
+		GpuStats: []api.GpuStat{{Timestamp: "2026-11-11T08:00:00Z", ID: 0, Name: "live"}},
+	})
+	if len(m.gpuStats) == 0 || m.sysStat == nil {
+		t.Fatal("setup: legacy stats not seeded")
+	}
+
+	// A disabled response arrives with stale snapshot fields in the body.
+	off := false
+	m.applyPerformance(api.PerformanceResponse{
+		Enabled:  &off,
+		SysStats: []api.SysStat{{Timestamp: "2026-11-11T09:00:00Z", MemTotalMB: 999}},
+		GpuStats: []api.GpuStat{{Timestamp: "2026-11-11T09:00:00Z", ID: 0, Name: "stale"}},
+	})
+	if !m.perfDisabled {
+		t.Fatal("perfDisabled not set")
+	}
+	if len(m.gpuStats) != 0 || m.sysStat != nil {
+		t.Errorf("disabled response reseeded legacy stats: gpuStats=%v sysStat=%v", m.gpuStats, m.sysStat)
+	}
+}
