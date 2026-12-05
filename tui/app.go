@@ -735,15 +735,18 @@ func (m *Model) fetchPerformance() tea.Cmd {
 // applyPerformance merges new performance entries into the latest-stats
 // state. Runs in Update (UI goroutine).
 func (m *Model) applyPerformance(resp api.PerformanceResponse) {
-	if resp.Enabled != nil {
-		m.perfDisabled = !*resp.Enabled
-		if m.perfDisabled {
-			// Stale readings must not masquerade as current data: drop them
-			// so the Hardware/Status views fall through to the disabled
-			// notice, and re-enabling refills from the next poll.
-			m.sysStat = nil
-			m.gpuStats = nil
-		}
+	// Recomputed from every response, never sticky: GetPerformance forces
+	// Enabled=false on any 503, but a recovered legacy server answers 200
+	// WITHOUT the enabled field — keeping the flag set there would let the
+	// merge guards discard fresh snapshots forever. IsDisabled() treats an
+	// absent field as not disabled, which is exactly the recovery signal.
+	m.perfDisabled = resp.IsDisabled()
+	if m.perfDisabled {
+		// Stale readings must not masquerade as current data: drop them
+		// so the Hardware/Status views fall through to the disabled
+		// notice, and re-enabling refills from the next poll.
+		m.sysStat = nil
+		m.gpuStats = nil
 	}
 	if resp.IsSeriesFormat() {
 		m.perfSeriesMode = true

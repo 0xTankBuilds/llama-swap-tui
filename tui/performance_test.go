@@ -420,4 +420,18 @@ func TestPerformanceDisabledLegacyBodyDoesNotReseed(t *testing.T) {
 	if len(m.gpuStats) != 0 || m.sysStat != nil {
 		t.Errorf("disabled response reseeded legacy stats: gpuStats=%v sysStat=%v", m.gpuStats, m.sysStat)
 	}
+
+	// Recovery: the next successful legacy poll omits enabled entirely.
+	// The flag must reset and fresh snapshots must flow again — a sticky
+	// disabled state would blank the tabs until the TUI restarts.
+	m.applyPerformance(api.PerformanceResponse{
+		SysStats: []api.SysStat{{Timestamp: "2026-11-11T10:00:00Z", MemTotalMB: 64000}},
+		GpuStats: []api.GpuStat{{Timestamp: "2026-11-11T10:00:00Z", ID: 0, Name: "recovered"}},
+	})
+	if m.perfDisabled {
+		t.Fatal("perfDisabled stuck after a healthy legacy response")
+	}
+	if m.sysStat == nil || m.sysStat.MemTotalMB != 64000 || m.gpuStats[0] == nil || m.gpuStats[0].Name != "recovered" {
+		t.Errorf("recovery did not reseed stats: sysStat=%v gpuStats=%v", m.sysStat, m.gpuStats)
+	}
 }
