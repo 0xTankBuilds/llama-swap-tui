@@ -24,11 +24,14 @@ func (r *PerformanceResponse) IsDisabled() bool {
 
 // LatestMillis returns the newest sample timestamp across all series, or 0
 // when there is no data. Used as the unix-millis ?after= cursor for v279+.
+// Series whose value array cannot pair with its timestamps are skipped: the
+// cursor may only advance past samples the merge actually consumed, or the
+// next incremental poll would silently drop them.
 func (r *PerformanceResponse) LatestMillis() int64 {
 	var maxT int64
 	for i := range r.Series {
 		s := &r.Series[i]
-		if n := len(s.T); n > 0 && s.T[n-1] > maxT {
+		if n := len(s.T); n > 0 && n == len(s.V) && s.T[n-1] > maxT {
 			maxT = s.T[n-1]
 		}
 	}

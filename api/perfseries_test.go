@@ -259,3 +259,32 @@ func TestIsDisabled(t *testing.T) {
 		t.Error("missing enabled field (legacy server) reported as disabled")
 	}
 }
+
+// Malformed series (t/v length mismatch or empty arrays) must be ignored, not
+// merged: latest() yields ok=false so no cached field is touched.
+func TestMergeIgnoresMalformedSeriesArrays(t *testing.T) {
+	resp := PerformanceResponse{
+		Devices: []PerfDevice{
+			{ID: "pci:0000:01:00.0", Kind: "gpu", Index: 0, Name: "A"},
+			{ID: "system", Kind: "system", Index: 0, Name: "system"},
+		},
+		Series: []PerfSeries{
+			{Device: "pci:0000:01:00.0", Metric: "gpu.util", T: []int64{100, 200}, V: []float64{5}}, // short v
+			{Device: "pci:0000:01:00.0", Metric: "gpu.temp", T: []int64{}, V: []float64{}},          // empty
+			{Device: "system", Metric: "load.1m", T: []int64{100}, V: []float64{7, 8}},              // short t
+		},
+	}
+	cache := map[int]*GpuStat{}
+	resp.MergeGpuStats(cache)
+	if len(cache) != 0 {
+		t.Errorf("malformed series created GPU entries: %+v", cache)
+	}
+	var sys *SysStat
+	resp.MergeSysStat(&sys)
+	if sys != nil {
+		t.Errorf("malformed series created a system snapshot: %+v", *sys)
+	}
+	if got := resp.LatestMillis(); got != 0 {
+		t.Errorf("LatestMillis = %d, malformed series should not advance the cursor", got)
+	}
+}
