@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -433,5 +434,130 @@ func TestPerformanceDisabledLegacyBodyDoesNotReseed(t *testing.T) {
 	}
 	if m.sysStat == nil || m.sysStat.MemTotalMB != 64000 || m.gpuStats[0] == nil || m.gpuStats[0].Name != "recovered" {
 		t.Errorf("recovery did not reseed stats: sysStat=%v gpuStats=%v", m.sysStat, m.gpuStats)
+	}
+}
+
+// TestPerformanceServerUpgradeRecovery: a session that seeded against a
+// legacy server keeps an RFC3339 cursor; when llama-swap is upgraded to
+// v279+ mid-session that cursor is rejected (400), previously forever —
+// every poll failed and the series format was never discovered. The client
+// must now reset the cursor, refetch without one, and re-detect.
+func TestPerformanceServerUpgradeRecovery(t *testing.T) {
+	var upgraded = false
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/performance", func(w http.ResponseWriter, r *http.Request) {
+		after := r.URL.Query().Get("after")
+		if !upgraded {
+			// legacy generation: snapshot shape, RFC3339 cursor accepted
+			_, _ = fmt.Fprint(w, `{"sys_stats":[{"timestamp":"2026-12-05T08:00:00Z","mem_total_mb":100}],`+
+				`"gpu_stats":[{"timestamp":"2026-12-05T08:00:00Z","id":0,"name":"old","gpu_util_pct":1}]}`)
+			return
+		}
+		// v279+ generation: series shape, rejects RFC3339 with 400.
+		if after != "" {
+			if _, err := strconv.ParseInt(after, 10, 64); err != nil {
+				http.Error(w, `{"error":{"message":"invalid 'after', use unix milliseconds"}}`, http.StatusBadRequest)
+				return
+			}
+		}
+		_, _ = fmt.Fprint(w, seriesPayload)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	m := NewModel(api.NewClient(srv.URL, http.Header{}), "test")
+	msg := m.fetchPerformance()()
+	next, _ := m.Update(msg)
+	m = next.(*Model)
+	if m.perfSeriesMode || m.gpuStats[0].Name != "old" {
+		t.Fatal("legacy seeding failed")
+	}
+
+	// Server upgraded under the live session.
+	upgraded = true
+	msg = m.fetchPerformance()() // sends RFC3339 cursor -> 400
+	if _, ok := msg.(PerfCursorRejectedMsg); !ok {
+		t.Fatalf("400 on cursor produced %T, want PerfCursorRejectedMsg", msg)
+	}
+	next, retry := m.Update(msg)
+	m = next.(*Model)
+	if m.perfCursor != nil {
+		t.Error("cursor not cleared on rejection")
+	}
+	if retry == nil {
+		t.Fatal("no immediate refetch scheduled after rejection")
+	}
+	msg = retry()
+	next, _ = m.Update(msg)
+	m = next.(*Model)
+
+	if !m.perfSeriesMode {
+		t.Fatal("series format not re-detected after recovery")
+	}
+	if m.gpuStats[0] == nil || m.gpuStats[0].Name != "RTX 3080" {
+		t.Errorf("series stats not applied after recovery: %+v", m.gpuStats[0])
+	}
+	// The cursor must now advance as unix millis on subsequent polls.
+	msg = m.fetchPerformance()()
+	fm, ok := msg.(PerfFetchedMsg)
+	if !ok {
+		t.Fatalf("poll after recovery failed: %T", msg)
+	}
+	next, _ = m.Update(fm)
+	m = next.(*Model)
+	if got := m.perfCursor.UnixMilli(); got != 1796461509764 {
+		t.Errorf("cursor = %d, want series millis", got)
+	}
+}
+
+// A disabled reply (503 whose body still carries decodable series) skips the
+// merge, so it must not advance the cursor either — jumping past samples that
+// were never applied would make recovery skip readings.
+func TestPerformanceDisabledDoesNotAdvanceCursor(t *testing.T) {
+	m := NewModel(api.NewClient("http://unused", http.Header{}), "test")
+	var resp api.PerformanceResponse
+	if err := json.Unmarshal([]byte(seriesPayload), &resp); err != nil {
+		t.Fatal(err)
+	}
+	m.applyPerformance(resp)
+	before := *m.perfCursor
+
+	off := false
+	m.applyPerformance(api.PerformanceResponse{
+		Enabled: &off,
+		Devices: resp.Devices,
+		Series:  resp.Series, // hypothetical disabled-with-data body
+	})
+	if got := *m.perfCursor; !got.Equal(before) {
+		t.Errorf("cursor advanced %v -> %v on a disabled, unmerged reply", before, got)
+	}
+}
+
+// While monitoring is disabled, late SSE perfsys/perfgpu events must not
+// resurrect readings that applyPerformance cleared.
+func TestPerformanceSSERespectsDisabled(t *testing.T) {
+	m := NewModel(api.NewClient("http://unused", http.Header{}), "test")
+	off := false
+	m.applyPerformance(api.PerformanceResponse{Enabled: &off})
+	if !m.perfDisabled {
+		t.Fatal("setup: not disabled")
+	}
+
+	next, _ := m.Update(SSEMsg{Type: "perfgpu", Data: `{"id":0,"name":"late","timestamp":"2026-12-05T08:00:00Z","gpu_util_pct":50}`})
+	m = next.(*Model)
+	next, _ = m.Update(SSEMsg{Type: "perfsys", Data: `{"timestamp":"2026-12-05T08:00:00Z","mem_total_mb":1}`})
+	m = next.(*Model)
+
+	if len(m.gpuStats) != 0 || m.sysStat != nil {
+		t.Errorf("SSE revived readings while disabled: gpuStats=%v sysStat=%v", m.gpuStats, m.sysStat)
+	}
+
+	// Re-enabled: SSE works again.
+	on := true
+	m.applyPerformance(api.PerformanceResponse{Enabled: &on})
+	next, _ = m.Update(SSEMsg{Type: "perfgpu", Data: `{"id":0,"name":"live","timestamp":"2026-12-05T08:00:00Z","gpu_util_pct":50}`})
+	m = next.(*Model)
+	if m.gpuStats[0] == nil || m.gpuStats[0].Name != "live" {
+		t.Error("SSE still blocked after re-enabling")
 	}
 }

@@ -112,6 +112,13 @@ type FetchErrMsg struct {
 
 func (e FetchErrMsg) Error() string { return e.err.Error() }
 
+// PerfCursorRejectedMsg signals that /api/performance rejected the current
+// ?after= cursor with HTTP 400 — in practice the server generation changed
+// under a live session (llama-swap upgraded pre-v279 → v279+, which rejects
+// RFC3339 cursors). The handler forgets the cursor and the detected format
+// so the next full poll re-detects; like FetchErrMsg it never touches conn.
+type PerfCursorRejectedMsg struct{}
+
 // ShutdownMsg triggers graceful shutdown.
 type ShutdownMsg struct{}
 
@@ -378,6 +385,14 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// errMsg. fetchVersion and fetchModelActivity already swallow
 		// poll errors the same way.
 		return m, nil
+
+	case PerfCursorRejectedMsg:
+		// Server changed generation mid-session: reset to the unknown
+		// state and refetch immediately without a cursor — the response
+		// shape re-detects legacy vs v279+ series in applyPerformance.
+		m.perfCursor = nil
+		m.perfSeriesMode = false
+		return m, m.fetchPerformance()
 
 	case SSEMsg:
 		return m.handleSSE(msg)
@@ -726,6 +741,15 @@ func (m *Model) fetchPerformance() tea.Cmd {
 		defer cancel()
 		resp, err := m.client.GetPerformance(ctx, cursor)
 		if err != nil {
+			// A cursor rejection means the server generation changed under
+			// us (v279+ answers RFC3339 with 400 — e.g. llama-swap was
+			// upgraded mid-session). Ask the UI goroutine to forget the
+			// cursor and re-detect on a full fetch; a normal failure just
+			// rides the discarded FetchErrMsg path.
+			var he *api.HTTPError
+			if cursor != "" && errors.As(err, &he) && he.StatusCode == http.StatusBadRequest {
+				return PerfCursorRejectedMsg{}
+			}
 			return FetchErrMsg{err: fmt.Errorf("fetch performance: %w", err)}
 		}
 		return PerfFetchedMsg{resp: *resp}
@@ -761,11 +785,16 @@ func (m *Model) applyPerformance(resp api.PerformanceResponse) {
 			m.perfCursor = &time.Time{}
 		}
 		// Advance to the newest sample instant, never retreat (same rule as
-		// the legacy path: rewinding refetches the whole ring buffer).
-		if ms := resp.LatestMillis(); ms > 0 {
-			next := time.UnixMilli(ms).UTC()
-			if next.After(*m.perfCursor) {
-				m.perfCursor = &next
+		// the legacy path: rewinding refetches the whole ring buffer). But
+		// only past samples the merge actually consumed: a disabled reply
+		// (503 carrying decodable series) skips the merge entirely, and
+		// advancing anyway would make recovery skip readings never applied.
+		if !m.perfDisabled {
+			if ms := resp.LatestMillis(); ms > 0 {
+				next := time.UnixMilli(ms).UTC()
+				if next.After(*m.perfCursor) {
+					m.perfCursor = &next
+				}
 			}
 		}
 		return
@@ -981,19 +1010,26 @@ func (m *Model) handleSSE(msg SSEMsg) (tea.Model, tea.Cmd) {
 
 	case "perfsys":
 		m.conn = connConnected
-		var sysStat api.SysStat
-		if err := json.Unmarshal([]byte(msg.Data), &sysStat); err == nil {
-			m.sysStat = &sysStat
+		// Late SSE events must not resurrect readings that a disabled
+		// /api/performance response just cleared; the poll merge paths
+		// apply the same guard.
+		if !m.perfDisabled {
+			var sysStat api.SysStat
+			if err := json.Unmarshal([]byte(msg.Data), &sysStat); err == nil {
+				m.sysStat = &sysStat
+			}
 		}
 
 	case "perfgpu":
 		m.conn = connConnected
-		var gpuStat api.GpuStat
-		if err := json.Unmarshal([]byte(msg.Data), &gpuStat); err == nil {
-			if m.gpuStats == nil {
-				m.gpuStats = make(map[int]*api.GpuStat)
+		if !m.perfDisabled {
+			var gpuStat api.GpuStat
+			if err := json.Unmarshal([]byte(msg.Data), &gpuStat); err == nil {
+				if m.gpuStats == nil {
+					m.gpuStats = make(map[int]*api.GpuStat)
+				}
+				m.gpuStats[gpuStat.ID] = &gpuStat
 			}
-			m.gpuStats[gpuStat.ID] = &gpuStat
 		}
 	}
 	return m, nil
