@@ -250,9 +250,13 @@ func (m *Model) renderGPUCard() string {
 	b.WriteString(m.cardHeader("GPU", colorInfo))
 
 	if len(m.gpuStats) == 0 {
+		msg := "  Waiting for GPU performance data..."
+		if m.perfDisabled {
+			msg = "  Performance monitoring disabled in llama-swap"
+		}
 		b.WriteString(lipgloss.NewStyle().
 			Foreground(lipgloss.Color(colorTextTertiary)).
-			Render("  Waiting for GPU performance data...") + "\n")
+			Render(msg) + "\n")
 		return b.String()
 	}
 
@@ -302,7 +306,7 @@ func (m *Model) renderGpuRow(gs *api.GpuStat, barW int) string {
 		lipgloss.NewStyle().Foreground(lipgloss.Color(tempColor)).Render(fmt.Sprintf("%d°C", gs.TempC)) + "\n")
 
 	// VRAM bar (color-coded)
-	memBars := int(memPct / 100.0 * float64(barW))
+	memBars := barCount(memPct, barW)
 	memColor := colorStatusReady
 	if memPct > 90 {
 		memColor = colorStatusError
@@ -315,7 +319,7 @@ func (m *Model) renderGpuRow(gs *api.GpuStat, barW int) string {
 		gs.MemUsedMB, gs.MemTotalMB, memPct))
 
 	// GPU util bar (color-coded)
-	gutilBars := int(gs.GpuUtilPct / 100.0 * float64(barW))
+	gutilBars := barCount(gs.GpuUtilPct, barW)
 	gutilColor := colorStatusReady
 	if gs.GpuUtilPct > 80 {
 		gutilColor = colorStatusError

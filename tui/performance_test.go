@@ -1,9 +1,11 @@
 package tui
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -183,5 +185,490 @@ func TestFetchPerformanceLive(t *testing.T) {
 	}
 	if len(m.gpuStats) == 0 {
 		t.Fatal("gpuStats not seeded after second poll")
+	}
+}
+
+// seriesPayload is a minimal v279+ /api/performance response: devices +
+// series arrays with unix-millisecond timestamps, no legacy snapshot fields.
+const seriesPayload = `{"enabled":true,"now":1796461509764,
+ "devices":[{"id":"system","kind":"system","index":0,"name":"system"},
+            {"id":"pci:0000:01:00.0","kind":"gpu","index":0,"name":"RTX 3080"}],
+ "series":[{"device":"pci:0000:01:00.0","metric":"gpu.util","unit":"percent","source":"nvidia-smi","t":[1796461504764,1796461509764],"v":[10,89]},
+           {"device":"pci:0000:01:00.0","metric":"gpu.mem.total","unit":"bytes","source":"nvidia-smi","t":[1796461509764],"v":[21474836480]},
+           {"device":"pci:0000:01:00.0","metric":"gpu.mem.used","unit":"bytes","source":"nvidia-smi","t":[1796461509764],"v":[19159580672]},
+           {"device":"system","metric":"load.1m","unit":"","source":"sysmon","t":[1796461509764],"v":[0.97]}]}`
+
+// TestPerformanceSeriesCursorIsUnixMillis guards the v279 regression: the
+// server switched /api/performance to the series shape and now rejects an
+// RFC3339 ?after= with HTTP 400 ("invalid 'after', use unix milliseconds").
+// Sending RFC3339 made every poll after the first fail silently (FetchErrMsg
+// is discarded), so the GPU sections rendered blank forever.
+func TestPerformanceSeriesCursorIsUnixMillis(t *testing.T) {
+	var seen []string
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/performance", func(w http.ResponseWriter, r *http.Request) {
+		after := r.URL.Query().Get("after")
+		seen = append(seen, after)
+		if after != "" {
+			if _, err := time.Parse(time.RFC3339, after); err == nil {
+				// A numeric cursor also parses fine as a number; only reject
+				// anything that is not pure digits, like the real v279 server.
+				http.Error(w, `{"error":{"message":"invalid 'after', use unix milliseconds"}}`, http.StatusBadRequest)
+				return
+			}
+		}
+		_, _ = fmt.Fprint(w, seriesPayload)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	m := NewModel(api.NewClient(srv.URL, http.Header{}), "test")
+	for poll := 1; poll <= 3; poll++ {
+		msg := m.fetchPerformance()()
+		fm, ok := msg.(PerfFetchedMsg)
+		if !ok {
+			t.Fatalf("poll %d did not fetch: %T", poll, msg)
+		}
+		next, _ := m.Update(fm)
+		m = next.(*Model)
+	}
+
+	if len(seen) != 3 {
+		t.Fatalf("server saw %d requests, want 3", len(seen))
+	}
+	if seen[0] != "" {
+		t.Errorf("first poll sent after=%q, want empty", seen[0])
+	}
+	for _, a := range seen[1:] {
+		if a == "" {
+			t.Fatal("cursor not sent after series poll")
+		}
+		if strings.ContainsAny(a, "-T:+Z") {
+			t.Errorf("series cursor %q is not unix millis — v279 rejects it with 400", a)
+			continue
+		}
+		if a != "1796461509764" {
+			t.Errorf("cursor = %q, want newest sample 1796461509764", a)
+		}
+	}
+	if !m.perfSeriesMode {
+		t.Error("perfSeriesMode not set after series response")
+	}
+	if len(m.gpuStats) != 1 || m.gpuStats[0] == nil || m.gpuStats[0].GpuUtilPct != 89 {
+		t.Errorf("gpuStats not populated from series: %+v", m.gpuStats)
+	}
+	if m.sysStat == nil || m.sysStat.LoadAvg1 != 0.97 {
+		t.Errorf("sysStat not populated from series: %+v", m.sysStat)
+	}
+}
+
+// TestPerformanceSeriesStalePollKeepsStats guards the incremental-poll merge:
+// a ?after= response with no fresh samples must not wipe known GPU stats.
+func TestPerformanceSeriesStalePollKeepsStats(t *testing.T) {
+	m := NewModel(api.NewClient("http://unused", http.Header{}), "test")
+	var resp api.PerformanceResponse
+	if err := json.Unmarshal([]byte(seriesPayload), &resp); err != nil {
+		t.Fatalf("fixture: %v", err)
+	}
+	m.applyPerformance(resp)
+	if len(m.gpuStats) != 1 {
+		t.Fatalf("gpuStats not seeded: %+v", m.gpuStats)
+	}
+
+	// Next poll: same devices, no samples in the window.
+	m.applyPerformance(api.PerformanceResponse{
+		Devices: resp.Devices,
+	})
+	if m.gpuStats[0] == nil || m.gpuStats[0].GpuUtilPct != 89 {
+		t.Errorf("stale poll clobbered GPU stats: %+v", m.gpuStats[0])
+	}
+	if got := m.perfCursor.UnixMilli(); got != 1796461509764 {
+		t.Errorf("cursor rewound to %d, want 1796461509764", got)
+	}
+}
+
+// TestPerformanceDisabledIsSurfaced covers the known gap where a server with
+// performance.disabled: true answered 503 {"enabled": false}: the error was
+// discarded and the UI showed a blank GPU card forever. Now the 503 body is
+// decoded, the cached readings are dropped, and the sections say why instead
+// of keeping stale numbers alive as if they were current.
+func TestPerformanceDisabledIsSurfaced(t *testing.T) {
+	var disable = false
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/performance", func(w http.ResponseWriter, _ *http.Request) {
+		if disable {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = fmt.Fprint(w, `{"enabled":false}`)
+			return
+		}
+		_, _ = fmt.Fprint(w, seriesPayload)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	m := NewModel(api.NewClient(srv.URL, http.Header{}), "test")
+
+	// Seed live GPU readings while monitoring is on.
+	msg := m.fetchPerformance()()
+	fm, ok := msg.(PerfFetchedMsg)
+	if !ok {
+		t.Fatalf("enabled server produced %T, want PerfFetchedMsg", msg)
+	}
+	next, _ := m.Update(fm)
+	m = next.(*Model)
+	if len(m.gpuStats) == 0 {
+		t.Fatal("gpuStats not seeded before disabling")
+	}
+
+	// The server then reports monitoring disabled.
+	disable = true
+	msg = m.fetchPerformance()()
+	fm, ok = msg.(PerfFetchedMsg)
+	if !ok {
+		t.Fatalf("disabled server produced %T, want PerfFetchedMsg", msg)
+	}
+	next, _ = m.Update(fm)
+	m = next.(*Model)
+
+	if !m.perfDisabled {
+		t.Fatal("perfDisabled not set from enabled:false")
+	}
+	if len(m.gpuStats) != 0 || m.sysStat != nil {
+		t.Errorf("stale readings kept after disable: gpuStats=%v sysStat=%v", m.gpuStats, m.sysStat)
+	}
+	m.winW, m.winH = 100, 40
+	m.recalcVP(1)
+	if view := m.renderHardwareBody(); !strings.Contains(view, "disabled") {
+		t.Error("hardware view does not mention disabled monitoring")
+	}
+	if view := m.renderGPUCard(); !strings.Contains(view, "disabled") {
+		t.Error("status GPU card does not mention disabled monitoring")
+	}
+}
+
+// TestPerfBarsClampAfterTotalOnlyPoll guards the render panic: a field-level
+// merge lets a cached usage exceed a newly reported total (poll with
+// mem.total/swap.total but no used samples), pushing pct above 100. The bar
+// code then computed a negative padding count and strings.Repeat panicked.
+func TestPerfBarsClampAfterTotalOnlyPoll(t *testing.T) {
+	m := NewModel(api.NewClient("http://unused", http.Header{}), "test")
+	m.applyPerformance(api.PerformanceResponse{
+		Devices: []api.PerfDevice{{ID: "system", Kind: "system", Index: 0, Name: "system"}},
+		Series: []api.PerfSeries{
+			{Device: "system", Metric: "mem.total", T: []int64{1000}, V: []float64{34359738368}}, // 32768 MB
+			{Device: "system", Metric: "mem.used", T: []int64{1000}, V: []float64{17179869184}},  // 16384 MB
+			{Device: "system", Metric: "swap.total", T: []int64{1000}, V: []float64{8589934592}}, // 8192 MB
+			{Device: "system", Metric: "swap.used", T: []int64{1000}, V: []float64{4294967296}},  // 4096 MB
+		},
+	})
+
+	// Next poll: totals shrink (memory reconfigured) but no used samples.
+	m.applyPerformance(api.PerformanceResponse{
+		Devices: []api.PerfDevice{{ID: "system", Kind: "system", Index: 0, Name: "system"}},
+		Series: []api.PerfSeries{
+			{Device: "system", Metric: "mem.total", T: []int64{2000}, V: []float64{4294967296}},  // 4096 MB < cached 16384
+			{Device: "system", Metric: "swap.total", T: []int64{2000}, V: []float64{2147483648}}, // 2048 MB < cached 4096
+		},
+	})
+	if m.sysStat == nil || m.sysStat.MemUsedMB <= m.sysStat.MemTotalMB {
+		t.Fatalf("setup: expected usage above total, got %+v", m.sysStat)
+	}
+
+	m.winW, m.winH = 100, 40
+	m.recalcVP(1)
+	if view := m.renderHardwareBody(); !strings.Contains(view, "Used:") {
+		t.Error("memory section missing after skew")
+	}
+	// Status GPU card path must not panic either once gpuStats skew.
+	m.applyPerformance(api.PerformanceResponse{
+		Devices: []api.PerfDevice{{ID: "pci:0000:01:00.0", Kind: "gpu", Index: 0, Name: "G"}},
+		Series: []api.PerfSeries{
+			{Device: "pci:0000:01:00.0", Metric: "gpu.mem.total", T: []int64{3000}, V: []float64{1073741824}}, // 1024 MB, below cached usage
+			{Device: "pci:0000:01:00.0", Metric: "gpu.util", T: []int64{3000}, V: []float64{150}},             // over 100%
+		},
+	})
+	if view := m.renderGPUCard(); !strings.Contains(view, "GPU") {
+		t.Error("GPU card missing after skewed totals")
+	}
+}
+
+// TestPerformanceDisabledLegacyBodyDoesNotReseed guards the disabled guard on
+// the legacy merge: a 503 body can still carry gpu_stats/sys_stats (an older
+// server serving stale snapshots while reporting monitoring off). The clear
+// on disable must not be undone by the very response that disabled it.
+func TestPerformanceDisabledLegacyBodyDoesNotReseed(t *testing.T) {
+	m := NewModel(api.NewClient("http://unused", http.Header{}), "test")
+
+	// Enabled legacy server seeds stats (no enabled field = legacy).
+	m.applyPerformance(api.PerformanceResponse{
+		SysStats: []api.SysStat{{Timestamp: "2026-11-11T08:00:00Z", MemTotalMB: 100}},
+		GpuStats: []api.GpuStat{{Timestamp: "2026-11-11T08:00:00Z", ID: 0, Name: "live"}},
+	})
+	if len(m.gpuStats) == 0 || m.sysStat == nil {
+		t.Fatal("setup: legacy stats not seeded")
+	}
+
+	// A disabled response arrives with stale snapshot fields in the body.
+	off := false
+	m.applyPerformance(api.PerformanceResponse{
+		Enabled:  &off,
+		SysStats: []api.SysStat{{Timestamp: "2026-11-11T09:00:00Z", MemTotalMB: 999}},
+		GpuStats: []api.GpuStat{{Timestamp: "2026-11-11T09:00:00Z", ID: 0, Name: "stale"}},
+	})
+	if !m.perfDisabled {
+		t.Fatal("perfDisabled not set")
+	}
+	if len(m.gpuStats) != 0 || m.sysStat != nil {
+		t.Errorf("disabled response reseeded legacy stats: gpuStats=%v sysStat=%v", m.gpuStats, m.sysStat)
+	}
+
+	// Recovery: the next successful legacy poll omits enabled entirely.
+	// The flag must reset and fresh snapshots must flow again — a sticky
+	// disabled state would blank the tabs until the TUI restarts.
+	m.applyPerformance(api.PerformanceResponse{
+		SysStats: []api.SysStat{{Timestamp: "2026-11-11T10:00:00Z", MemTotalMB: 64000}},
+		GpuStats: []api.GpuStat{{Timestamp: "2026-11-11T10:00:00Z", ID: 0, Name: "recovered"}},
+	})
+	if m.perfDisabled {
+		t.Fatal("perfDisabled stuck after a healthy legacy response")
+	}
+	if m.sysStat == nil || m.sysStat.MemTotalMB != 64000 || m.gpuStats[0] == nil || m.gpuStats[0].Name != "recovered" {
+		t.Errorf("recovery did not reseed stats: sysStat=%v gpuStats=%v", m.sysStat, m.gpuStats)
+	}
+}
+
+// TestPerformanceServerUpgradeRecovery: a session that seeded against a
+// legacy server keeps an RFC3339 cursor; when llama-swap is upgraded to
+// v279+ mid-session that cursor is rejected (400), previously forever —
+// every poll failed and the series format was never discovered. The client
+// must now reset the cursor, refetch without one, and re-detect.
+func TestPerformanceServerUpgradeRecovery(t *testing.T) {
+	var upgraded = false
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/performance", func(w http.ResponseWriter, r *http.Request) {
+		after := r.URL.Query().Get("after")
+		if !upgraded {
+			// legacy generation: snapshot shape, RFC3339 cursor accepted
+			_, _ = fmt.Fprint(w, `{"sys_stats":[{"timestamp":"2026-12-05T08:00:00Z","mem_total_mb":100}],`+
+				`"gpu_stats":[{"timestamp":"2026-12-05T08:00:00Z","id":0,"name":"old","gpu_util_pct":1}]}`)
+			return
+		}
+		// v279+ generation: series shape, rejects RFC3339 with 400.
+		if after != "" {
+			if _, err := strconv.ParseInt(after, 10, 64); err != nil {
+				http.Error(w, `{"error":{"message":"invalid 'after', use unix milliseconds"}}`, http.StatusBadRequest)
+				return
+			}
+		}
+		_, _ = fmt.Fprint(w, seriesPayload)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	m := NewModel(api.NewClient(srv.URL, http.Header{}), "test")
+	msg := m.fetchPerformance()()
+	next, _ := m.Update(msg)
+	m = next.(*Model)
+	if m.perfSeriesMode || m.gpuStats[0].Name != "old" {
+		t.Fatal("legacy seeding failed")
+	}
+
+	// Server upgraded under the live session.
+	upgraded = true
+	msg = m.fetchPerformance()() // sends RFC3339 cursor -> 400
+	if _, ok := msg.(PerfCursorRejectedMsg); !ok {
+		t.Fatalf("400 on cursor produced %T, want PerfCursorRejectedMsg", msg)
+	}
+	next, retry := m.Update(msg)
+	m = next.(*Model)
+	if m.perfCursor != nil {
+		t.Error("cursor not cleared on rejection")
+	}
+	if retry == nil {
+		t.Fatal("no immediate refetch scheduled after rejection")
+	}
+	msg = retry()
+	next, _ = m.Update(msg)
+	m = next.(*Model)
+
+	if !m.perfSeriesMode {
+		t.Fatal("series format not re-detected after recovery")
+	}
+	if m.gpuStats[0] == nil || m.gpuStats[0].Name != "RTX 3080" {
+		t.Errorf("series stats not applied after recovery: %+v", m.gpuStats[0])
+	}
+	// The cursor must now advance as unix millis on subsequent polls.
+	msg = m.fetchPerformance()()
+	fm, ok := msg.(PerfFetchedMsg)
+	if !ok {
+		t.Fatalf("poll after recovery failed: %T", msg)
+	}
+	next, _ = m.Update(fm)
+	m = next.(*Model)
+	if got := m.perfCursor.UnixMilli(); got != 1796461509764 {
+		t.Errorf("cursor = %d, want series millis", got)
+	}
+}
+
+// A disabled reply (503 carrying fresh decodable series) must reset the
+// cursor outright — and must neither merge nor advance past what it skipped: the readings the
+// old cursor acknowledged were cleared, so the first reply after re-enabling
+// has to be a full fetch that rebuilds every device and field from the ring
+// buffer — an incremental cursor would leave non-re-reporting fields blank.
+// The disabled body deliberately carries samples NEWER than the current
+// cursor: without the reset the cursor would jump to them and the test fails.
+func TestPerformanceDisabledResetsCursor(t *testing.T) {
+	m := NewModel(api.NewClient("http://unused", http.Header{}), "test")
+	var resp api.PerformanceResponse
+	if err := json.Unmarshal([]byte(seriesPayload), &resp); err != nil {
+		t.Fatal(err)
+	}
+	m.applyPerformance(resp)
+	before := *m.perfCursor
+
+	off := false
+	disabled := api.PerformanceResponse{
+		Enabled: &off,
+		Devices: resp.Devices,
+		Series: []api.PerfSeries{
+			{Device: "pci:0000:01:00.0", Metric: "gpu.util",
+				T: []int64{before.UnixMilli() + 5000}, V: []float64{42}},
+		},
+	}
+	m.applyPerformance(disabled)
+	if m.perfCursor != nil {
+		t.Errorf("cursor = %v after disable, want nil (recovery must be a full fetch)", *m.perfCursor)
+	}
+	// The disabled body carried gpu.util=42 — it must not have been merged.
+	if len(m.gpuStats) != 0 || m.sysStat != nil {
+		t.Errorf("disabled reply touched the model: gpuStats=%v sysStat=%v", m.gpuStats, m.sysStat)
+	}
+
+	// Recovery: the next successful reply seeds from a full fetch again.
+	m.applyPerformance(resp)
+	if m.perfCursor == nil || !m.perfCursor.Equal(before) {
+		t.Errorf("cursor after recovery = %v, want reseeded to the full payload stamp", m.perfCursor)
+	}
+}
+
+// While monitoring is disabled, late SSE perfsys/perfgpu events must not
+// resurrect readings that applyPerformance cleared.
+func TestPerformanceSSERespectsDisabled(t *testing.T) {
+	m := NewModel(api.NewClient("http://unused", http.Header{}), "test")
+	off := false
+	m.applyPerformance(api.PerformanceResponse{Enabled: &off})
+	if !m.perfDisabled {
+		t.Fatal("setup: not disabled")
+	}
+
+	next, _ := m.Update(SSEMsg{Type: "perfgpu", Data: `{"id":0,"name":"late","timestamp":"2026-12-05T08:00:00Z","gpu_util_pct":50}`})
+	m = next.(*Model)
+	next, _ = m.Update(SSEMsg{Type: "perfsys", Data: `{"timestamp":"2026-12-05T08:00:00Z","mem_total_mb":1}`})
+	m = next.(*Model)
+
+	if len(m.gpuStats) != 0 || m.sysStat != nil {
+		t.Errorf("SSE revived readings while disabled: gpuStats=%v sysStat=%v", m.gpuStats, m.sysStat)
+	}
+
+	// Re-enabled: SSE works again.
+	on := true
+	m.applyPerformance(api.PerformanceResponse{Enabled: &on})
+	next, _ = m.Update(SSEMsg{Type: "perfgpu", Data: `{"id":0,"name":"live","timestamp":"2026-12-05T08:00:00Z","gpu_util_pct":50}`})
+	m = next.(*Model)
+	if m.gpuStats[0] == nil || m.gpuStats[0].Name != "live" {
+		t.Error("SSE still blocked after re-enabling")
+	}
+}
+
+// TestPerformanceStaleReplyCannotReviveState: polls overlap (1s tick, 10s
+// timeout, manual refresh — no in-flight guard), so a request that started
+// while monitoring was enabled can complete AFTER a disabled reply reset the
+// baseline. Without generation stamping that stale enabled reply would clear
+// perfDisabled, restore a cursor from its samples, and half-merge GPUs with
+// zeroed memory fields. It must be discarded outright.
+func TestPerformanceStaleReplyCannotReviveState(t *testing.T) {
+	var resp api.PerformanceResponse
+	if err := json.Unmarshal([]byte(seriesPayload), &resp); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprint(w, seriesPayload)
+	}))
+	defer srv.Close()
+	m := NewModel(api.NewClient(srv.URL, http.Header{}), "test")
+
+	// Request A starts while enabled (captures the current generation).
+	msgA := m.fetchPerformance()()
+	fmA, ok := msgA.(PerfFetchedMsg)
+	if !ok {
+		t.Fatalf("setup: %T", msgA)
+	}
+
+	// A disabled reply lands first and resets the baseline.
+	off := false
+	next, _ := m.Update(PerfFetchedMsg{resp: api.PerformanceResponse{Enabled: &off}, gen: fmA.gen})
+	m = next.(*Model)
+	if !m.perfDisabled || m.perfCursor != nil {
+		t.Fatal("setup: baseline not reset by disabled reply")
+	}
+
+	// A's (stale) enabled reply arrives afterwards.
+	next, _ = m.Update(fmA)
+	m = next.(*Model)
+	if !m.perfDisabled {
+		t.Error("stale enabled reply cleared perfDisabled")
+	}
+	if m.perfCursor != nil || len(m.gpuStats) != 0 || m.sysStat != nil {
+		t.Errorf("stale reply resurrected state: cursor=%v gpuStats=%v sysStat=%v", m.perfCursor, m.gpuStats, m.sysStat)
+	}
+
+	// Fresh replies from the new generation still apply normally.
+	msgB := m.fetchPerformance()()
+	fmB, ok := msgB.(PerfFetchedMsg)
+	if !ok {
+		t.Fatalf("fresh poll: %T", msgB)
+	}
+	next, _ = m.Update(fmB)
+	m = next.(*Model)
+	if m.perfDisabled || len(m.gpuStats) == 0 || m.perfCursor == nil {
+		t.Errorf("fresh reply rejected: disabled=%v gpuStats=%v cursor=%v", m.perfDisabled, m.gpuStats, m.perfCursor)
+	}
+}
+
+// TestPerformanceStaleRejectionCannotResetBaseline is the mirror case: a 400
+// rejection from a pre-reset request must not clobber a healthy baseline.
+func TestPerformanceStaleRejectionCannotResetBaseline(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprint(w, seriesPayload)
+	}))
+	defer srv.Close()
+	m := NewModel(api.NewClient(srv.URL, http.Header{}), "test")
+	msgA := m.fetchPerformance()()
+	fmA, ok := msgA.(PerfFetchedMsg)
+	if !ok {
+		t.Fatalf("setup: %T", msgA)
+	}
+	next, _ := m.Update(fmA) // seeds cursor + stats at gen fmA.gen
+	m = next.(*Model)
+	if m.perfCursor == nil {
+		t.Fatal("setup: cursor not seeded")
+	}
+
+	// Baseline reset via a disabled reply (bumps the generation). The
+	// rejection issued by the earlier request (stale gen) then arrives and
+	// must not clobber the healthy post-reset state or schedule a refetch.
+	off := false
+	next, _ = m.Update(PerfFetchedMsg{resp: api.PerformanceResponse{Enabled: &off}, gen: fmA.gen})
+	m = next.(*Model)
+	if m.perfCursor != nil {
+		t.Fatal("setup: baseline not reset")
+	}
+	next, cmd := m.Update(PerfCursorRejectedMsg{gen: fmA.gen})
+	m = next.(*Model)
+	if cmd != nil {
+		t.Error("stale rejection scheduled a refetch")
+	}
+	if !m.perfDisabled || !m.perfSeriesMode {
+		t.Errorf("stale rejection altered state: disabled=%v seriesMode=%v", m.perfDisabled, m.perfSeriesMode)
 	}
 }

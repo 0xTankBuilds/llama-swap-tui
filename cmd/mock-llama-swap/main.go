@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -38,6 +39,48 @@ func writeJSON(body string) http.HandlerFunc {
 		_, _ = w.Write([]byte(body))
 	}
 }
+
+// performanceHandler mirrors the llama-swap v279+ /api/performance series
+// shape: devices + parallel t/v arrays with unix-millisecond timestamps, and
+// an ?after= cursor in unix millis (RFC3339 is rejected with 400, like the
+// real server).
+func performanceHandler(w http.ResponseWriter, r *http.Request) {
+	after := r.URL.Query().Get("after")
+	if after != "" {
+		if _, err := strconv.ParseInt(after, 10, 64); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"message":"invalid 'after', use unix milliseconds"}}`))
+			return
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write([]byte(mockPerformanceJSON))
+}
+
+const mockPerformanceJSON = `{"enabled":true,"now":1796461362763,` +
+	`"devices":[{"id":"system","kind":"system","index":0,"name":"system"},` +
+	`{"id":"cpu:0","kind":"cpu","index":0,"name":"core 0"},` +
+	`{"id":"net:eth0","kind":"net","index":1,"name":"eth0"},` +
+	`{"id":"pci:0000:01:00.0","kind":"gpu","index":0,"name":"Mock GPU"}],` +
+	`"series":[` +
+	`{"device":"system","metric":"load.1m","unit":"","source":"sysmon","t":[1796461354764,1796461359764],"v":[0.42,0.43]},` +
+	`{"device":"system","metric":"load.5m","unit":"","source":"sysmon","t":[1796461354764,1796461359764],"v":[0.5,0.51]},` +
+	`{"device":"system","metric":"load.15m","unit":"","source":"sysmon","t":[1796461354764,1796461359764],"v":[0.6,0.61]},` +
+	`{"device":"system","metric":"mem.total","unit":"bytes","source":"sysmon","t":[1796461359764],"v":[34359738368]},` +
+	`{"device":"system","metric":"mem.used","unit":"bytes","source":"sysmon","t":[1796461359764],"v":[17179869184]},` +
+	`{"device":"system","metric":"mem.free","unit":"bytes","source":"sysmon","t":[1796461359764],"v":[8589934592]},` +
+	`{"device":"system","metric":"swap.total","unit":"bytes","source":"sysmon","t":[1796461359764],"v":[8589934592]},` +
+	`{"device":"system","metric":"swap.used","unit":"bytes","source":"sysmon","t":[1796461359764],"v":[429496729]},` +
+	`{"device":"cpu:0","metric":"cpu.util","unit":"percent","source":"sysmon","t":[1796461359764],"v":[25.5]},` +
+	`{"device":"net:eth0","metric":"net.recv","unit":"bytes","source":"sysmon","t":[1796461359764],"v":[1024]},` +
+	`{"device":"net:eth0","metric":"net.sent","unit":"bytes","source":"sysmon","t":[1796461359764],"v":[2048]},` +
+	`{"device":"pci:0000:01:00.0","metric":"gpu.util","unit":"percent","source":"nvidia-smi","t":[1796461354764,1796461359764],"v":[8,10]},` +
+	`{"device":"pci:0000:01:00.0","metric":"gpu.temp","unit":"celsius","source":"nvidia-smi","t":[1796461359764],"v":[55]},` +
+	`{"device":"pci:0000:01:00.0","metric":"gpu.fan","unit":"percent","source":"nvidia-smi","t":[1796461359764],"v":[40]},` +
+	`{"device":"pci:0000:01:00.0","metric":"gpu.power","unit":"watts","source":"nvidia-smi","t":[1796461359764],"v":[95.5]},` +
+	`{"device":"pci:0000:01:00.0","metric":"gpu.mem.used","unit":"bytes","source":"nvidia-smi","t":[1796461359764],"v":[5368709120]},` +
+	`{"device":"pci:0000:01:00.0","metric":"gpu.mem.total","unit":"bytes","source":"nvidia-smi","t":[1796461359764],"v":[8589934592]}` +
+	`],"waitingForModel":[]}`
 
 // sseHandler sends one modelStatus event on connect (which marks the TUI
 // connected), then a heartbeat comment every 5s to keep the stream alive
@@ -132,7 +175,7 @@ func main() {
 	mux.HandleFunc("/api/metrics/stats", writeJSON(`{}`))
 	mux.HandleFunc("/api/hardware", writeJSON(`{}`))
 	mux.HandleFunc("/api/profiles", writeJSON(`{"active":"default","profiles":[{"id":"default","description":"Mock default profile","pins":{}}]}`))
-	mux.HandleFunc("/api/performance", writeJSON(`{"sys_stats":[{"timestamp":"t1","mem_total_mb":100,"mem_used_mb":10}],"gpu_stats":[{"timestamp":"t1","id":0,"name":"T","gpu_util_pct":10}]}`))
+	mux.HandleFunc("/api/performance", performanceHandler)
 	mux.HandleFunc("/api/tailcat", writeJSON(`{}`))
 	mux.HandleFunc("/api/events", sseHandler)
 	mux.HandleFunc("/logs/stream", logStreamHandler)

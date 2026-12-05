@@ -160,18 +160,12 @@ func (c *SSEClient) readLoop(ctx context.Context) {
 			}
 
 			if readErr != nil {
-				if readErr == io.EOF {
-					break
-				}
-				select {
-				case <-ctx.Done():
-					_ = resp.Body.Close()
-					return
-				case <-c.done:
-					_ = resp.Body.Close()
-					return
-				default:
-				}
+				// Any read error ends this stream attempt. io.EOF is a clean
+				// server-side close; a transport error (reset, timeout) is
+				// persistent — retrying Read on the dead body would spin in
+				// place forever without reconnecting or surfacing anything.
+				// Break out like EOF: close the body, back off, reconnect.
+				break
 			}
 		}
 
@@ -224,10 +218,21 @@ func (e *HTTPError) Error() string {
 
 // doJSON performs a GET request and decodes the JSON response into v.
 func (c *Client) doJSON(ctx context.Context, path string, v interface{}) error {
+	_, err := c.doJSONStatuses(ctx, path, v, http.StatusOK)
+	return err
+}
+
+// doJSONStatuses performs a GET request, accepting any of the given status
+// codes, and decodes the JSON response body into v. It returns the HTTP
+// status (0 when the request never reached the server) alongside the error,
+// so callers can treat an accepted-but-unexpected status (like the 503
+// performance-disabled response with an empty or foreign body) by status
+// rather than trusting the body.
+func (c *Client) doJSONStatuses(ctx context.Context, path string, v interface{}, okStatuses ...int) (int, error) {
 	url := c.BaseURL + path
 	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
-		return fmt.Errorf("request %s: %w", path, err)
+		return 0, fmt.Errorf("request %s: %w", path, err)
 	}
 	for k, vals := range c.Header {
 		for _, v := range vals {
@@ -237,20 +242,27 @@ func (c *Client) doJSON(ctx context.Context, path string, v interface{}) error {
 
 	resp, err := c.httpCli.Do(req)
 	if err != nil {
-		return fmt.Errorf("GET %s: %w", path, err)
+		return 0, fmt.Errorf("GET %s: %w", path, err)
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusOK {
-		return &HTTPError{Path: path, StatusCode: resp.StatusCode}
+	ok := false
+	for _, s := range okStatuses {
+		if resp.StatusCode == s {
+			ok = true
+			break
+		}
+	}
+	if !ok {
+		return resp.StatusCode, &HTTPError{Path: path, StatusCode: resp.StatusCode}
 	}
 
 	if v != nil {
 		if err := json.NewDecoder(resp.Body).Decode(v); err != nil {
-			return fmt.Errorf("decode %s: %w", path, err)
+			return resp.StatusCode, fmt.Errorf("decode %s: %w", path, err)
 		}
 	}
-	return nil
+	return resp.StatusCode, nil
 }
 
 // doJSONPost performs a POST request with a JSON body and decodes the response.
@@ -515,9 +527,14 @@ func (c *Client) GetHardware(ctx context.Context) (*HardwareSnapshot, error) {
 }
 
 // GetPerformance fetches historical performance data from /api/performance.
-// after is an RFC3339 timestamp echoed by a previous call; the server rejects
-// anything it cannot parse, so it MUST be percent-encoded — a raw "+" in the
-// UTC offset ("...+01:00") decodes to a space and yields HTTP 400.
+// after is echoed from a previous call: an RFC3339 timestamp for legacy
+// snapshot servers, or unix milliseconds for v279+ series servers (which
+// reject RFC3339 with HTTP 400). It MUST be percent-encoded — a raw "+" in a
+// UTC offset decodes to a space and yields HTTP 400. llama-swap answers 503
+// only when performance monitoring is disabled (performance.disabled: true);
+// the body varies (older builds send {"enabled":false}, empty bodies and
+// proxy error pages occur too), so ANY 503 is reported as disabled — status
+// decides, never the body — instead of surfacing as a silent fetch failure.
 func (c *Client) GetPerformance(ctx context.Context, after string) (*PerformanceResponse, error) {
 	q := url.Values{}
 	if after != "" {
@@ -528,7 +545,13 @@ func (c *Client) GetPerformance(ctx context.Context, after string) (*Performance
 		path += "?" + q.Encode()
 	}
 	var result PerformanceResponse
-	if err := c.doJSON(ctx, path, &result); err != nil {
+	status, err := c.doJSONStatuses(ctx, path, &result, http.StatusOK, http.StatusServiceUnavailable)
+	if status == http.StatusServiceUnavailable {
+		off := false
+		result.Enabled = &off
+		return &result, nil
+	}
+	if err != nil {
 		return nil, err
 	}
 	return &result, nil
@@ -548,14 +571,15 @@ func (c *Client) UnloadAllModels(ctx context.Context) error {
 	return c.doJSONPost(ctx, "/api/models/unload", nil, nil)
 }
 
-// UnloadModel sends POST /api/models/unload/{model}.
+// UnloadModel sends POST /api/models/unload/{model}. The name is escaped so
+// a model id containing slashes or spaces cannot forge a different path.
 func (c *Client) UnloadModel(ctx context.Context, model string) error {
-	return c.doJSONPost(ctx, "/api/models/unload/"+model, nil, nil)
+	return c.doJSONPost(ctx, "/api/models/unload/"+url.PathEscape(model), nil, nil)
 }
 
 // CancelInflightRequest sends POST /api/inflight/{id}/cancel.
 func (c *Client) CancelInflightRequest(ctx context.Context, id string) error {
-	return c.doJSONPost(ctx, "/api/inflight/"+id+"/cancel", nil, nil)
+	return c.doJSONPost(ctx, "/api/inflight/"+url.PathEscape(id)+"/cancel", nil, nil)
 }
 
 // LoadModel initiates loading a model via GET /upstream/{model}.

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -111,6 +112,15 @@ type FetchErrMsg struct {
 
 func (e FetchErrMsg) Error() string { return e.err.Error() }
 
+// PerfCursorRejectedMsg signals that /api/performance rejected the current
+// ?after= cursor with HTTP 400 — in practice the server generation changed
+// under a live session (llama-swap upgraded pre-v279 → v279+, which rejects
+// RFC3339 cursors). The handler forgets the cursor and the detected format
+// so the next full poll re-detects; like FetchErrMsg it never touches conn.
+type PerfCursorRejectedMsg struct {
+	gen uint64 // perfGen at request time; stale rejections are discarded
+}
+
 // ShutdownMsg triggers graceful shutdown.
 type ShutdownMsg struct{}
 
@@ -148,6 +158,7 @@ type HardwareFetchedMsg struct {
 
 type PerfFetchedMsg struct {
 	resp api.PerformanceResponse
+	gen  uint64 // perfGen at request time; stale replies are discarded
 }
 
 type ModelsFetchedMsg struct {
@@ -227,7 +238,11 @@ type Model struct {
 	// Live performance (SSE perfsys / perfgpu + /api/performance polling)
 	sysStat    *api.SysStat
 	gpuStats   map[int]*api.GpuStat // latest per-GPU stats, keyed by GPU ID
-	perfCursor *time.Time           // last-seen perf timestamp, RFC3339 (?after=)
+	perfCursor *time.Time           // last-seen perf timestamp (?after= cursor: unix millis on v279+ series servers, RFC3339Nano on legacy)
+
+	perfSeriesMode bool   // server answers /api/performance in the v279+ series shape
+	perfDisabled   bool   // server reports performance monitoring is disabled
+	perfGen        uint64 // bumped whenever the perf baseline resets (disabled reply, cursor rejection); replies from older generations are stale (polls overlap: 1s tick, 10s timeout, no in-flight guard) and must not resurrect cleared state
 
 	// Log source filter
 	logFilter logSourceFilter
@@ -375,6 +390,20 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// poll errors the same way.
 		return m, nil
 
+	case PerfCursorRejectedMsg:
+		// Stale rejection from a pre-reset request: the baseline it refers
+		// to is already gone.
+		if msg.gen != m.perfGen {
+			return m, nil
+		}
+		// Server changed generation mid-session: reset to the unknown
+		// state and refetch immediately without a cursor — the response
+		// shape re-detects legacy vs v279+ series in applyPerformance.
+		m.perfCursor = nil
+		m.perfSeriesMode = false
+		m.perfGen++
+		return m, m.fetchPerformance()
+
 	case SSEMsg:
 		return m.handleSSE(msg)
 
@@ -421,6 +450,13 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case PerfFetchedMsg:
+		// Polls overlap (1s tick, 10s timeout, manual refresh), so a reply
+		// can predate a baseline reset (disabled reply, cursor rejection)
+		// yet arrive after it. Such stale replies must not resurrect the
+		// cleared state: the flag, the cursor, or half-merged GPUs.
+		if msg.gen != m.perfGen {
+			return m, nil
+		}
 		m.applyPerformance(msg.resp)
 		return m, nil
 
@@ -705,26 +741,88 @@ func (m *Model) fetchHardware() tea.Cmd {
 // on SSE perf events.
 func (m *Model) fetchPerformance() tea.Cmd {
 	// Capture the cursor on the UI goroutine so the Cmd closure reads no
-	// shared state. RFC3339Nano preserves sub-second ordering within a poll.
+	// shared state. v279+ series servers want the cursor as unix millis and
+	// reject RFC3339 with HTTP 400; legacy snapshot servers want RFC3339Nano
+	// (sub-second ordering preserved within a poll). A zero cursor sends no
+	// after= at all — servers reject the epoch forms.
 	cursor := ""
-	if m.perfCursor != nil {
-		cursor = m.perfCursor.Format(time.RFC3339Nano)
+	if m.perfCursor != nil && !m.perfCursor.IsZero() {
+		if m.perfSeriesMode {
+			cursor = strconv.FormatInt(m.perfCursor.UnixMilli(), 10)
+		} else {
+			cursor = m.perfCursor.Format(time.RFC3339Nano)
+		}
 	}
+	gen := m.perfGen
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		resp, err := m.client.GetPerformance(ctx, cursor)
 		if err != nil {
+			// A cursor rejection means the server generation changed under
+			// us (v279+ answers RFC3339 with 400 — e.g. llama-swap was
+			// upgraded mid-session). Ask the UI goroutine to forget the
+			// cursor and re-detect on a full fetch; a normal failure just
+			// rides the discarded FetchErrMsg path.
+			var he *api.HTTPError
+			if cursor != "" && errors.As(err, &he) && he.StatusCode == http.StatusBadRequest {
+				return PerfCursorRejectedMsg{gen: gen}
+			}
 			return FetchErrMsg{err: fmt.Errorf("fetch performance: %w", err)}
 		}
-		return PerfFetchedMsg{resp: *resp}
+		return PerfFetchedMsg{resp: *resp, gen: gen}
 	}
 }
 
 // applyPerformance merges new performance entries into the latest-stats
 // state. Runs in Update (UI goroutine).
 func (m *Model) applyPerformance(resp api.PerformanceResponse) {
+	// Recomputed from every response, never sticky: GetPerformance forces
+	// Enabled=false on any 503, but a recovered legacy server answers 200
+	// WITHOUT the enabled field — keeping the flag set there would let the
+	// merge guards discard fresh snapshots forever. IsDisabled() treats an
+	// absent field as not disabled, which is exactly the recovery signal.
+	m.perfDisabled = resp.IsDisabled()
+	if m.perfDisabled {
+		// Stale readings must not masquerade as current data: drop them
+		// so the Hardware/Status views fall through to the disabled
+		// notice. The cursor is reset too — the readings it acknowledged
+		// are gone, so the first successful reply after re-enabling must
+		// be a full fetch that rebuilds every device and field from the
+		// ring buffer; an incremental cursor would leave fields that do
+		// not re-report blank forever. Everything below (merge, cursor
+		// advance, legacy snapshot handling) is skipped for disabled
+		// replies, so their bodies — even ones carrying stale snapshots —
+		// cannot touch the model.
+		m.sysStat = nil
+		m.gpuStats = nil
+		m.perfCursor = nil
+		m.perfGen++
+		return
+	}
+	if resp.IsSeriesFormat() {
+		m.perfSeriesMode = true
+		resp.MergeSysStat(&m.sysStat)
+		if m.gpuStats == nil {
+			m.gpuStats = make(map[int]*api.GpuStat)
+		}
+		resp.MergeGpuStats(m.gpuStats)
+		if m.perfCursor == nil {
+			m.perfCursor = &time.Time{}
+		}
+		// Advance to the newest merged sample, never retreat (same rule
+		// as the legacy path: rewinding refetches the whole ring buffer).
+		if ms := resp.LatestMillis(); ms > 0 {
+			next := time.UnixMilli(ms).UTC()
+			if next.After(*m.perfCursor) {
+				m.perfCursor = &next
+			}
+		}
+		return
+	}
 	var lastSys, lastGpu time.Time
+	// (Disabled replies returned above: their bodies can never reseed,
+	// legacy or series.)
 	if n := len(resp.SysStats); n > 0 {
 		m.sysStat = &resp.SysStats[n-1]
 		lastSys = parsePerfTime(resp.SysStats[n-1].Timestamp)
@@ -932,19 +1030,26 @@ func (m *Model) handleSSE(msg SSEMsg) (tea.Model, tea.Cmd) {
 
 	case "perfsys":
 		m.conn = connConnected
-		var sysStat api.SysStat
-		if err := json.Unmarshal([]byte(msg.Data), &sysStat); err == nil {
-			m.sysStat = &sysStat
+		// Late SSE events must not resurrect readings that a disabled
+		// /api/performance response just cleared; the poll merge paths
+		// apply the same guard.
+		if !m.perfDisabled {
+			var sysStat api.SysStat
+			if err := json.Unmarshal([]byte(msg.Data), &sysStat); err == nil {
+				m.sysStat = &sysStat
+			}
 		}
 
 	case "perfgpu":
 		m.conn = connConnected
-		var gpuStat api.GpuStat
-		if err := json.Unmarshal([]byte(msg.Data), &gpuStat); err == nil {
-			if m.gpuStats == nil {
-				m.gpuStats = make(map[int]*api.GpuStat)
+		if !m.perfDisabled {
+			var gpuStat api.GpuStat
+			if err := json.Unmarshal([]byte(msg.Data), &gpuStat); err == nil {
+				if m.gpuStats == nil {
+					m.gpuStats = make(map[int]*api.GpuStat)
+				}
+				m.gpuStats[gpuStat.ID] = &gpuStat
 			}
-			m.gpuStats[gpuStat.ID] = &gpuStat
 		}
 	}
 	return m, nil
