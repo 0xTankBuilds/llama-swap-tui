@@ -768,46 +768,47 @@ func (m *Model) applyPerformance(resp api.PerformanceResponse) {
 	if m.perfDisabled {
 		// Stale readings must not masquerade as current data: drop them
 		// so the Hardware/Status views fall through to the disabled
-		// notice, and re-enabling refills from the next poll.
+		// notice. The cursor is reset too — the readings it acknowledged
+		// are gone, so the first successful reply after re-enabling must
+		// be a full fetch that rebuilds every device and field from the
+		// ring buffer; an incremental cursor would leave fields that do
+		// not re-report blank forever. Everything below (merge, cursor
+		// advance, legacy snapshot handling) is skipped for disabled
+		// replies, so their bodies — even ones carrying stale snapshots —
+		// cannot touch the model.
 		m.sysStat = nil
 		m.gpuStats = nil
+		m.perfCursor = nil
+		return
 	}
 	if resp.IsSeriesFormat() {
 		m.perfSeriesMode = true
-		if !m.perfDisabled {
-			resp.MergeSysStat(&m.sysStat)
-			if m.gpuStats == nil {
-				m.gpuStats = make(map[int]*api.GpuStat)
-			}
-			resp.MergeGpuStats(m.gpuStats)
+		resp.MergeSysStat(&m.sysStat)
+		if m.gpuStats == nil {
+			m.gpuStats = make(map[int]*api.GpuStat)
 		}
+		resp.MergeGpuStats(m.gpuStats)
 		if m.perfCursor == nil {
 			m.perfCursor = &time.Time{}
 		}
-		// Advance to the newest sample instant, never retreat (same rule as
-		// the legacy path: rewinding refetches the whole ring buffer). But
-		// only past samples the merge actually consumed: a disabled reply
-		// (503 carrying decodable series) skips the merge entirely, and
-		// advancing anyway would make recovery skip readings never applied.
-		if !m.perfDisabled {
-			if ms := resp.LatestMillis(); ms > 0 {
-				next := time.UnixMilli(ms).UTC()
-				if next.After(*m.perfCursor) {
-					m.perfCursor = &next
-				}
+		// Advance to the newest merged sample, never retreat (same rule
+		// as the legacy path: rewinding refetches the whole ring buffer).
+		if ms := resp.LatestMillis(); ms > 0 {
+			next := time.UnixMilli(ms).UTC()
+			if next.After(*m.perfCursor) {
+				m.perfCursor = &next
 			}
 		}
 		return
 	}
 	var lastSys, lastGpu time.Time
-	// Same disabled guard as the series branch: a 503 can still carry legacy
-	// snapshot fields in its body, and those readings must not flow back
-	// into the model after the disable cleared them.
-	if n := len(resp.SysStats); n > 0 && !m.perfDisabled {
+	// (Disabled replies returned above: their bodies can never reseed,
+	// legacy or series.)
+	if n := len(resp.SysStats); n > 0 {
 		m.sysStat = &resp.SysStats[n-1]
 		lastSys = parsePerfTime(resp.SysStats[n-1].Timestamp)
 	}
-	if len(resp.GpuStats) > 0 && !m.perfDisabled {
+	if len(resp.GpuStats) > 0 {
 		if m.gpuStats == nil {
 			m.gpuStats = make(map[int]*api.GpuStat)
 		}

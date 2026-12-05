@@ -510,10 +510,14 @@ func TestPerformanceServerUpgradeRecovery(t *testing.T) {
 	}
 }
 
-// A disabled reply (503 whose body still carries decodable series) skips the
-// merge, so it must not advance the cursor either — jumping past samples that
-// were never applied would make recovery skip readings.
-func TestPerformanceDisabledDoesNotAdvanceCursor(t *testing.T) {
+// A disabled reply (503 carrying fresh decodable series) must reset the
+// cursor outright — and must neither merge nor advance past what it skipped: the readings the
+// old cursor acknowledged were cleared, so the first reply after re-enabling
+// has to be a full fetch that rebuilds every device and field from the ring
+// buffer — an incremental cursor would leave non-re-reporting fields blank.
+// The disabled body deliberately carries samples NEWER than the current
+// cursor: without the reset the cursor would jump to them and the test fails.
+func TestPerformanceDisabledResetsCursor(t *testing.T) {
 	m := NewModel(api.NewClient("http://unused", http.Header{}), "test")
 	var resp api.PerformanceResponse
 	if err := json.Unmarshal([]byte(seriesPayload), &resp); err != nil {
@@ -523,13 +527,27 @@ func TestPerformanceDisabledDoesNotAdvanceCursor(t *testing.T) {
 	before := *m.perfCursor
 
 	off := false
-	m.applyPerformance(api.PerformanceResponse{
+	disabled := api.PerformanceResponse{
 		Enabled: &off,
 		Devices: resp.Devices,
-		Series:  resp.Series, // hypothetical disabled-with-data body
-	})
-	if got := *m.perfCursor; !got.Equal(before) {
-		t.Errorf("cursor advanced %v -> %v on a disabled, unmerged reply", before, got)
+		Series: []api.PerfSeries{
+			{Device: "pci:0000:01:00.0", Metric: "gpu.util",
+				T: []int64{before.UnixMilli() + 5000}, V: []float64{42}},
+		},
+	}
+	m.applyPerformance(disabled)
+	if m.perfCursor != nil {
+		t.Errorf("cursor = %v after disable, want nil (recovery must be a full fetch)", *m.perfCursor)
+	}
+	// The disabled body carried gpu.util=42 — it must not have been merged.
+	if len(m.gpuStats) != 0 || m.sysStat != nil {
+		t.Errorf("disabled reply touched the model: gpuStats=%v sysStat=%v", m.gpuStats, m.sysStat)
+	}
+
+	// Recovery: the next successful reply seeds from a full fetch again.
+	m.applyPerformance(resp)
+	if m.perfCursor == nil || !m.perfCursor.Equal(before) {
+		t.Errorf("cursor after recovery = %v, want reseeded to the full payload stamp", m.perfCursor)
 	}
 }
 
