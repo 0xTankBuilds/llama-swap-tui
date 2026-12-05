@@ -344,3 +344,49 @@ func TestPerformanceDisabledIsSurfaced(t *testing.T) {
 		t.Error("status GPU card does not mention disabled monitoring")
 	}
 }
+
+// TestPerfBarsClampAfterTotalOnlyPoll guards the render panic: a field-level
+// merge lets a cached usage exceed a newly reported total (poll with
+// mem.total/swap.total but no used samples), pushing pct above 100. The bar
+// code then computed a negative padding count and strings.Repeat panicked.
+func TestPerfBarsClampAfterTotalOnlyPoll(t *testing.T) {
+	m := NewModel(api.NewClient("http://unused", http.Header{}), "test")
+	m.applyPerformance(api.PerformanceResponse{
+		Devices: []api.PerfDevice{{ID: "system", Kind: "system", Index: 0, Name: "system"}},
+		Series: []api.PerfSeries{
+			{Device: "system", Metric: "mem.total", T: []int64{1000}, V: []float64{34359738368}}, // 32768 MB
+			{Device: "system", Metric: "mem.used", T: []int64{1000}, V: []float64{17179869184}},  // 16384 MB
+			{Device: "system", Metric: "swap.total", T: []int64{1000}, V: []float64{8589934592}}, // 8192 MB
+			{Device: "system", Metric: "swap.used", T: []int64{1000}, V: []float64{4294967296}},  // 4096 MB
+		},
+	})
+
+	// Next poll: totals shrink (memory reconfigured) but no used samples.
+	m.applyPerformance(api.PerformanceResponse{
+		Devices: []api.PerfDevice{{ID: "system", Kind: "system", Index: 0, Name: "system"}},
+		Series: []api.PerfSeries{
+			{Device: "system", Metric: "mem.total", T: []int64{2000}, V: []float64{4294967296}},  // 4096 MB < cached 16384
+			{Device: "system", Metric: "swap.total", T: []int64{2000}, V: []float64{2147483648}}, // 2048 MB < cached 4096
+		},
+	})
+	if m.sysStat == nil || m.sysStat.MemUsedMB <= m.sysStat.MemTotalMB {
+		t.Fatalf("setup: expected usage above total, got %+v", m.sysStat)
+	}
+
+	m.winW, m.winH = 100, 40
+	m.recalcVP(1)
+	if view := m.renderHardwareBody(); !strings.Contains(view, "Used:") {
+		t.Error("memory section missing after skew")
+	}
+	// Status GPU card path must not panic either once gpuStats skew.
+	m.applyPerformance(api.PerformanceResponse{
+		Devices: []api.PerfDevice{{ID: "pci:0000:01:00.0", Kind: "gpu", Index: 0, Name: "G"}},
+		Series: []api.PerfSeries{
+			{Device: "pci:0000:01:00.0", Metric: "gpu.mem.total", T: []int64{3000}, V: []float64{1073741824}}, // 1024 MB, below cached usage
+			{Device: "pci:0000:01:00.0", Metric: "gpu.util", T: []int64{3000}, V: []float64{150}},             // over 100%
+		},
+	})
+	if view := m.renderGPUCard(); !strings.Contains(view, "GPU") {
+		t.Error("GPU card missing after skewed totals")
+	}
+}

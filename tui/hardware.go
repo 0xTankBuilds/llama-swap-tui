@@ -123,7 +123,7 @@ func (m *Model) renderCPUSection() string {
 		}
 		for i := 0; i < maxBars; i++ {
 			pct := m.sysStat.CPUUtilPerCore[i]
-			bars := int(pct / 100.0 * float64(barW))
+			bars := barCount(pct, barW)
 			color := colorStatusReady
 			if pct > 80 {
 				color = colorStatusError
@@ -171,7 +171,7 @@ func (m *Model) renderMemorySection() string {
 			m.sysStat.MemUsedMB, m.sysStat.MemTotalMB, usedPct))
 
 		// Memory bar
-		bars := int(usedPct / 100.0 * float64(barW))
+		bars := barCount(usedPct, barW)
 		color := colorStatusReady
 		if usedPct > 90 {
 			color = colorStatusError
@@ -187,7 +187,7 @@ func (m *Model) renderMemorySection() string {
 			swapPct := float64(m.sysStat.SwapUsedMB) / float64(m.sysStat.SwapTotalMB) * 100
 			b.WriteString(fmt.Sprintf("  Swap: %d MB / %d MB (%.1f%%)\n",
 				m.sysStat.SwapUsedMB, m.sysStat.SwapTotalMB, swapPct))
-			sbars := int(swapPct / 100.0 * float64(barW))
+			sbars := barCount(swapPct, barW)
 			scolor := colorStatusReady
 			if swapPct > 80 {
 				scolor = colorStatusError
@@ -306,6 +306,21 @@ func (m *Model) renderLivePerf() string {
 	return b.String()
 }
 
+// barCount converts a percentage into a block count clamped to [0, width].
+// Field-level series merges can leave a cached usage above a newly reported
+// total (>100%), and servers may report odd util/fan values; strings.Repeat
+// panics on negative counts, so every perf bar must clamp.
+func barCount(pct float64, width int) int {
+	bars := int(pct / 100.0 * float64(width))
+	if bars < 0 {
+		return 0
+	}
+	if bars > width {
+		return width
+	}
+	return bars
+}
+
 func (m *Model) renderGpuStatBlock(gs *api.GpuStat, barW int) string {
 	var b strings.Builder
 
@@ -318,7 +333,7 @@ func (m *Model) renderGpuStatBlock(gs *api.GpuStat, barW int) string {
 	b.WriteString(fmt.Sprintf("    Temp: %d°C (GPU) / %d°C (VRAM)\n", gs.TempC, gs.VramTempC))
 
 	// GPU utilization bar
-	gutilBars := int(gs.GpuUtilPct / 100.0 * float64(barW))
+	gutilBars := barCount(gs.GpuUtilPct, barW)
 	gutilColor := colorStatusReady
 	if gs.GpuUtilPct > 80 {
 		gutilColor = colorStatusError
@@ -332,7 +347,7 @@ func (m *Model) renderGpuStatBlock(gs *api.GpuStat, barW int) string {
 	))
 
 	// VRAM bar
-	vramBars := int(memPct / 100.0 * float64(barW))
+	vramBars := barCount(memPct, barW)
 	vramColor := colorStatusReady
 	if memPct > 90 {
 		vramColor = colorStatusError
@@ -347,7 +362,7 @@ func (m *Model) renderGpuStatBlock(gs *api.GpuStat, barW int) string {
 
 	// Fan speed
 	if gs.FanSpeedPct > 0 {
-		fanBars := int(gs.FanSpeedPct / 100.0 * float64(barW))
+		fanBars := barCount(gs.FanSpeedPct, barW)
 		b.WriteString(fmt.Sprintf("    Fan:    [%s%s] %.1f%%\n",
 			strings.Repeat("█", fanBars),
 			strings.Repeat(" ", barW-fanBars),
