@@ -117,7 +117,9 @@ func (e FetchErrMsg) Error() string { return e.err.Error() }
 // under a live session (llama-swap upgraded pre-v279 → v279+, which rejects
 // RFC3339 cursors). The handler forgets the cursor and the detected format
 // so the next full poll re-detects; like FetchErrMsg it never touches conn.
-type PerfCursorRejectedMsg struct{}
+type PerfCursorRejectedMsg struct {
+	gen uint64 // perfGen at request time; stale rejections are discarded
+}
 
 // ShutdownMsg triggers graceful shutdown.
 type ShutdownMsg struct{}
@@ -156,6 +158,7 @@ type HardwareFetchedMsg struct {
 
 type PerfFetchedMsg struct {
 	resp api.PerformanceResponse
+	gen  uint64 // perfGen at request time; stale replies are discarded
 }
 
 type ModelsFetchedMsg struct {
@@ -237,8 +240,9 @@ type Model struct {
 	gpuStats   map[int]*api.GpuStat // latest per-GPU stats, keyed by GPU ID
 	perfCursor *time.Time           // last-seen perf timestamp (?after= cursor: unix millis on v279+ series servers, RFC3339Nano on legacy)
 
-	perfSeriesMode bool // server answers /api/performance in the v279+ series shape
-	perfDisabled   bool // server reports performance monitoring is disabled
+	perfSeriesMode bool   // server answers /api/performance in the v279+ series shape
+	perfDisabled   bool   // server reports performance monitoring is disabled
+	perfGen        uint64 // bumped whenever the perf baseline resets (disabled reply, cursor rejection); replies from older generations are stale (polls overlap: 1s tick, 10s timeout, no in-flight guard) and must not resurrect cleared state
 
 	// Log source filter
 	logFilter logSourceFilter
@@ -387,11 +391,17 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case PerfCursorRejectedMsg:
+		// Stale rejection from a pre-reset request: the baseline it refers
+		// to is already gone.
+		if msg.gen != m.perfGen {
+			return m, nil
+		}
 		// Server changed generation mid-session: reset to the unknown
 		// state and refetch immediately without a cursor — the response
 		// shape re-detects legacy vs v279+ series in applyPerformance.
 		m.perfCursor = nil
 		m.perfSeriesMode = false
+		m.perfGen++
 		return m, m.fetchPerformance()
 
 	case SSEMsg:
@@ -440,6 +450,13 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case PerfFetchedMsg:
+		// Polls overlap (1s tick, 10s timeout, manual refresh), so a reply
+		// can predate a baseline reset (disabled reply, cursor rejection)
+		// yet arrive after it. Such stale replies must not resurrect the
+		// cleared state: the flag, the cursor, or half-merged GPUs.
+		if msg.gen != m.perfGen {
+			return m, nil
+		}
 		m.applyPerformance(msg.resp)
 		return m, nil
 
@@ -736,6 +753,7 @@ func (m *Model) fetchPerformance() tea.Cmd {
 			cursor = m.perfCursor.Format(time.RFC3339Nano)
 		}
 	}
+	gen := m.perfGen
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
@@ -748,11 +766,11 @@ func (m *Model) fetchPerformance() tea.Cmd {
 			// rides the discarded FetchErrMsg path.
 			var he *api.HTTPError
 			if cursor != "" && errors.As(err, &he) && he.StatusCode == http.StatusBadRequest {
-				return PerfCursorRejectedMsg{}
+				return PerfCursorRejectedMsg{gen: gen}
 			}
 			return FetchErrMsg{err: fmt.Errorf("fetch performance: %w", err)}
 		}
-		return PerfFetchedMsg{resp: *resp}
+		return PerfFetchedMsg{resp: *resp, gen: gen}
 	}
 }
 
@@ -779,6 +797,7 @@ func (m *Model) applyPerformance(resp api.PerformanceResponse) {
 		m.sysStat = nil
 		m.gpuStats = nil
 		m.perfCursor = nil
+		m.perfGen++
 		return
 	}
 	if resp.IsSeriesFormat() {

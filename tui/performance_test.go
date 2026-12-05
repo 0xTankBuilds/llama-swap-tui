@@ -579,3 +579,96 @@ func TestPerformanceSSERespectsDisabled(t *testing.T) {
 		t.Error("SSE still blocked after re-enabling")
 	}
 }
+
+// TestPerformanceStaleReplyCannotReviveState: polls overlap (1s tick, 10s
+// timeout, manual refresh — no in-flight guard), so a request that started
+// while monitoring was enabled can complete AFTER a disabled reply reset the
+// baseline. Without generation stamping that stale enabled reply would clear
+// perfDisabled, restore a cursor from its samples, and half-merge GPUs with
+// zeroed memory fields. It must be discarded outright.
+func TestPerformanceStaleReplyCannotReviveState(t *testing.T) {
+	var resp api.PerformanceResponse
+	if err := json.Unmarshal([]byte(seriesPayload), &resp); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprint(w, seriesPayload)
+	}))
+	defer srv.Close()
+	m := NewModel(api.NewClient(srv.URL, http.Header{}), "test")
+
+	// Request A starts while enabled (captures the current generation).
+	msgA := m.fetchPerformance()()
+	fmA, ok := msgA.(PerfFetchedMsg)
+	if !ok {
+		t.Fatalf("setup: %T", msgA)
+	}
+
+	// A disabled reply lands first and resets the baseline.
+	off := false
+	next, _ := m.Update(PerfFetchedMsg{resp: api.PerformanceResponse{Enabled: &off}, gen: fmA.gen})
+	m = next.(*Model)
+	if !m.perfDisabled || m.perfCursor != nil {
+		t.Fatal("setup: baseline not reset by disabled reply")
+	}
+
+	// A's (stale) enabled reply arrives afterwards.
+	next, _ = m.Update(fmA)
+	m = next.(*Model)
+	if !m.perfDisabled {
+		t.Error("stale enabled reply cleared perfDisabled")
+	}
+	if m.perfCursor != nil || len(m.gpuStats) != 0 || m.sysStat != nil {
+		t.Errorf("stale reply resurrected state: cursor=%v gpuStats=%v sysStat=%v", m.perfCursor, m.gpuStats, m.sysStat)
+	}
+
+	// Fresh replies from the new generation still apply normally.
+	msgB := m.fetchPerformance()()
+	fmB, ok := msgB.(PerfFetchedMsg)
+	if !ok {
+		t.Fatalf("fresh poll: %T", msgB)
+	}
+	next, _ = m.Update(fmB)
+	m = next.(*Model)
+	if m.perfDisabled || len(m.gpuStats) == 0 || m.perfCursor == nil {
+		t.Errorf("fresh reply rejected: disabled=%v gpuStats=%v cursor=%v", m.perfDisabled, m.gpuStats, m.perfCursor)
+	}
+}
+
+// TestPerformanceStaleRejectionCannotResetBaseline is the mirror case: a 400
+// rejection from a pre-reset request must not clobber a healthy baseline.
+func TestPerformanceStaleRejectionCannotResetBaseline(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprint(w, seriesPayload)
+	}))
+	defer srv.Close()
+	m := NewModel(api.NewClient(srv.URL, http.Header{}), "test")
+	msgA := m.fetchPerformance()()
+	fmA, ok := msgA.(PerfFetchedMsg)
+	if !ok {
+		t.Fatalf("setup: %T", msgA)
+	}
+	next, _ := m.Update(fmA) // seeds cursor + stats at gen fmA.gen
+	m = next.(*Model)
+	if m.perfCursor == nil {
+		t.Fatal("setup: cursor not seeded")
+	}
+
+	// Baseline reset via a disabled reply (bumps the generation). The
+	// rejection issued by the earlier request (stale gen) then arrives and
+	// must not clobber the healthy post-reset state or schedule a refetch.
+	off := false
+	next, _ = m.Update(PerfFetchedMsg{resp: api.PerformanceResponse{Enabled: &off}, gen: fmA.gen})
+	m = next.(*Model)
+	if m.perfCursor != nil {
+		t.Fatal("setup: baseline not reset")
+	}
+	next, cmd := m.Update(PerfCursorRejectedMsg{gen: fmA.gen})
+	m = next.(*Model)
+	if cmd != nil {
+		t.Error("stale rejection scheduled a refetch")
+	}
+	if !m.perfDisabled || !m.perfSeriesMode {
+		t.Errorf("stale rejection altered state: disabled=%v seriesMode=%v", m.perfDisabled, m.perfSeriesMode)
+	}
+}
