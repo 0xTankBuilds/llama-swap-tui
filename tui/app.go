@@ -737,20 +737,22 @@ func (m *Model) fetchPerformance() tea.Cmd {
 func (m *Model) applyPerformance(resp api.PerformanceResponse) {
 	if resp.Enabled != nil {
 		m.perfDisabled = !*resp.Enabled
+		if m.perfDisabled {
+			// Stale readings must not masquerade as current data: drop them
+			// so the Hardware/Status views fall through to the disabled
+			// notice, and re-enabling refills from the next poll.
+			m.sysStat = nil
+			m.gpuStats = nil
+		}
 	}
 	if resp.IsSeriesFormat() {
 		m.perfSeriesMode = true
-		if sys := resp.SysStatFromSeries(); sys != nil {
-			m.sysStat = sys
-		}
-		if gpus := resp.GpuStatsFromSeries(); len(gpus) > 0 {
+		if !m.perfDisabled {
+			resp.MergeSysStat(&m.sysStat)
 			if m.gpuStats == nil {
 				m.gpuStats = make(map[int]*api.GpuStat)
 			}
-			for i := range gpus {
-				gs := gpus[i]
-				m.gpuStats[gs.ID] = &gs
-			}
+			resp.MergeGpuStats(m.gpuStats)
 		}
 		if m.perfCursor == nil {
 			m.perfCursor = &time.Time{}

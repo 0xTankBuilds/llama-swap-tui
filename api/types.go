@@ -274,7 +274,7 @@ type GpuStat struct {
 //     ?after= cursor in RFC3339).
 //
 // The legacy fields stay for backward compatibility; the series fields are
-// converted to SysStat/GpuStat by SysStatFromSeries/GpuStatsFromSeries.
+// converted field-by-field into SysStat/GpuStat by MergeSysStat/MergeGpuStats.
 type PerformanceResponse struct {
 	Enabled  *bool        `json:"enabled,omitempty"`
 	Now      int64        `json:"now,omitempty"`

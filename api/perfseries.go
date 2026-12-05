@@ -65,153 +65,136 @@ func (r *PerformanceResponse) devicesByKind(kind string) []PerfDevice {
 	return out
 }
 
-// GpuStatsFromSeries converts the v279+ series data into per-GPU snapshots.
-// GPUs with no samples in the response are omitted, so an incremental poll
-// (filtered by ?after=) never overwrites known-good stats with zeros.
-func (r *PerformanceResponse) GpuStatsFromSeries() []GpuStat {
-	gpus := r.devicesByKind("gpu")
-	out := make([]GpuStat, 0, len(gpus))
-	for _, d := range gpus {
-		var (
-			gs    GpuStat
-			lastT int64
-			found bool
-		)
-		seen := func(v int64) {
-			if v > lastT {
-				lastT = v
-			}
-			found = true
+// MergeGpuStats folds the v279+ series data into a per-GPU cache keyed by GPU
+// index, updating field by field: a metric with a fresh sample in the
+// response replaces its cached value; a metric without one keeps the cached
+// value. Incremental (?after=) polls carry each metric on its own sampling
+// interval, so a poll may deliver only gpu.util — replacing the whole
+// snapshot would zero temperature, fan, power, and memory. Presence (not
+// non-zeroness) decides: 0 is a legitimate reading for an idle GPU. GPUs with
+// no samples at all are skipped, so known-good stats are never overwritten
+// with zeros.
+func (r *PerformanceResponse) MergeGpuStats(cache map[int]*GpuStat) {
+	for _, d := range r.devicesByKind("gpu") {
+		gs := cache[d.Index]
+		if gs == nil {
+			gs = &GpuStat{ID: d.Index}
 		}
-		gs.ID = d.Index
 		gs.Name = d.Name
-		if v, t, ok := r.latest(d.ID, "gpu.util"); ok {
-			gs.GpuUtilPct = v
-			seen(t)
+		var lastT int64
+		found := false
+		set := func(metric string, fn func(float64)) {
+			if v, t, ok := r.latest(d.ID, metric); ok {
+				fn(v)
+				found = true
+				if t > lastT {
+					lastT = t
+				}
+			}
 		}
-		if v, t, ok := r.latest(d.ID, "gpu.temp"); ok {
-			gs.TempC = int(v)
-			seen(t)
-		}
-		if v, t, ok := r.latest(d.ID, "gpu.fan"); ok {
-			gs.FanSpeedPct = v
-			seen(t)
-		}
-		if v, t, ok := r.latest(d.ID, "gpu.power"); ok {
-			gs.PowerDrawW = v
-			seen(t)
-		}
-		used, usedT, haveUsed := r.latest(d.ID, "gpu.mem.used")
-		total, totalT, haveTotal := r.latest(d.ID, "gpu.mem.total")
-		if haveUsed {
-			gs.MemUsedMB = int(used / bytesPerMB)
-			seen(usedT)
-		}
-		if haveTotal {
-			gs.MemTotalMB = int(total / bytesPerMB)
-			seen(totalT)
-		}
-		if haveUsed && haveTotal && total > 0 {
-			gs.MemUtilPct = used / total * 100
-		}
+		set("gpu.util", func(v float64) { gs.GpuUtilPct = v })
+		set("gpu.temp", func(v float64) { gs.TempC = int(v) })
+		set("gpu.fan", func(v float64) { gs.FanSpeedPct = v })
+		set("gpu.power", func(v float64) { gs.PowerDrawW = v })
+		set("gpu.mem.used", func(v float64) { gs.MemUsedMB = int(v / bytesPerMB) })
+		set("gpu.mem.total", func(v float64) { gs.MemTotalMB = int(v / bytesPerMB) })
 		if !found {
 			continue
 		}
+		if gs.MemTotalMB > 0 {
+			gs.MemUtilPct = float64(gs.MemUsedMB) / float64(gs.MemTotalMB) * 100
+		}
 		gs.Timestamp = time.UnixMilli(lastT).UTC().Format(time.RFC3339Nano)
-		out = append(out, gs)
+		cache[d.Index] = gs
 	}
-	return out
 }
 
-// SysStatFromSeries converts the v279+ series data into a system snapshot.
-// Returns nil when the response carries no system metrics at all.
-func (r *PerformanceResponse) SysStatFromSeries() *SysStat {
-	var (
-		sys   SysStat
-		lastT int64
-		found bool
-	)
-	seen := func(v int64) {
-		if v > lastT {
-			lastT = v
-		}
+// MergeSysStat folds the v279+ system/cpu/net series into *dst, updating
+// field by field like MergeGpuStats: metrics absent from an incremental
+// response keep their cached values. *dst is allocated on first data.
+func (r *PerformanceResponse) MergeSysStat(dst **SysStat) {
+	sys := *dst
+	fresh := sys == nil
+	if fresh {
+		sys = &SysStat{}
+	}
+	var lastT int64
+	found := false
+	seen := func(t int64) {
 		found = true
+		if t > lastT {
+			lastT = t
+		}
+	}
+	set := func(device, metric string, fn func(float64)) {
+		if v, t, ok := r.latest(device, metric); ok {
+			fn(v)
+			seen(t)
+		}
 	}
 
 	for _, d := range r.Devices {
-		if d.Kind == "system" {
-			if v, t, ok := r.latest(d.ID, "load.1m"); ok {
-				sys.LoadAvg1 = v
-				seen(t)
+		if d.Kind != "system" {
+			continue
+		}
+		set(d.ID, "load.1m", func(v float64) { sys.LoadAvg1 = v })
+		set(d.ID, "load.5m", func(v float64) { sys.LoadAvg5 = v })
+		set(d.ID, "load.15m", func(v float64) { sys.LoadAvg15 = v })
+		set(d.ID, "mem.total", func(v float64) { sys.MemTotalMB = int(v / bytesPerMB) })
+		set(d.ID, "mem.used", func(v float64) { sys.MemUsedMB = int(v / bytesPerMB) })
+		set(d.ID, "mem.free", func(v float64) { sys.MemFreeMB = int(v / bytesPerMB) })
+		set(d.ID, "swap.total", func(v float64) { sys.SwapTotalMB = int(v / bytesPerMB) })
+		set(d.ID, "swap.used", func(v float64) { sys.SwapUsedMB = int(v / bytesPerMB) })
+	}
+
+	// Per-core utilization: one cpu device each, addressed by core index so a
+	// partial refresh updates only the cores that reported.
+	for _, c := range r.devicesByKind("cpu") {
+		if v, t, ok := r.latest(c.ID, "cpu.util"); ok {
+			for len(sys.CPUUtilPerCore) <= c.Index {
+				sys.CPUUtilPerCore = append(sys.CPUUtilPerCore, 0)
 			}
-			if v, t, ok := r.latest(d.ID, "load.5m"); ok {
-				sys.LoadAvg5 = v
-				seen(t)
-			}
-			if v, t, ok := r.latest(d.ID, "load.15m"); ok {
-				sys.LoadAvg15 = v
-				seen(t)
-			}
-			if v, t, ok := r.latest(d.ID, "mem.total"); ok {
-				sys.MemTotalMB = int(v / bytesPerMB)
-				seen(t)
-			}
-			if v, t, ok := r.latest(d.ID, "mem.used"); ok {
-				sys.MemUsedMB = int(v / bytesPerMB)
-				seen(t)
-			}
-			if v, t, ok := r.latest(d.ID, "mem.free"); ok {
-				sys.MemFreeMB = int(v / bytesPerMB)
-				seen(t)
-			}
-			if v, t, ok := r.latest(d.ID, "swap.total"); ok {
-				sys.SwapTotalMB = int(v / bytesPerMB)
-				seen(t)
-			}
-			if v, t, ok := r.latest(d.ID, "swap.used"); ok {
-				sys.SwapUsedMB = int(v / bytesPerMB)
-				seen(t)
-			}
+			sys.CPUUtilPerCore[c.Index] = v
+			seen(t)
 		}
 	}
 
-	// Per-core utilization: one cpu device each, ordered by core index.
-	if cores := r.devicesByKind("cpu"); len(cores) > 0 {
-		util := make([]float64, 0, len(cores))
-		for _, c := range cores {
-			if v, t, ok := r.latest(c.ID, "cpu.util"); ok {
-				util = append(util, v)
-				seen(t)
-			}
-		}
-		if len(util) > 0 {
-			sys.CPUUtilPerCore = util
-		}
-	}
-
-	// Network I/O per interface.
+	// Network I/O per interface, merged by interface name.
 	for _, d := range r.devicesByKind("net") {
 		rx, rxT, haveRx := r.latest(d.ID, "net.recv")
 		tx, txT, haveTx := r.latest(d.ID, "net.sent")
 		if !haveRx && !haveTx {
 			continue
 		}
+		idx := -1
+		for i := range sys.NetIO {
+			if sys.NetIO[i].Name == d.Name {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			sys.NetIO = append(sys.NetIO, NetIOStat{Name: d.Name})
+			idx = len(sys.NetIO) - 1
+		}
 		if haveRx {
+			sys.NetIO[idx].BytesRecv = int64(rx)
 			seen(rxT)
 		}
 		if haveTx {
+			sys.NetIO[idx].BytesSent = int64(tx)
 			seen(txT)
 		}
-		sys.NetIO = append(sys.NetIO, NetIOStat{
-			Name:      d.Name,
-			BytesRecv: int64(rx),
-			BytesSent: int64(tx),
-		})
 	}
 
 	if !found {
-		return nil
+		// A poll with no system metrics keeps the cached snapshot untouched;
+		// an empty fresh model stays nil.
+		if !fresh {
+			*dst = sys
+		}
+		return
 	}
 	sys.Timestamp = time.UnixMilli(lastT).UTC().Format(time.RFC3339Nano)
-	return &sys
+	*dst = sys
 }

@@ -289,31 +289,58 @@ func TestPerformanceSeriesStalePollKeepsStats(t *testing.T) {
 // TestPerformanceDisabledIsSurfaced covers the known gap where a server with
 // performance.disabled: true answered 503 {"enabled": false}: the error was
 // discarded and the UI showed a blank GPU card forever. Now the 503 body is
-// decoded and the sections say why.
+// decoded, the cached readings are dropped, and the sections say why instead
+// of keeping stale numbers alive as if they were current.
 func TestPerformanceDisabledIsSurfaced(t *testing.T) {
+	var disable = false
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/performance", func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusServiceUnavailable)
-		_, _ = fmt.Fprint(w, `{"enabled":false}`)
+		if disable {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = fmt.Fprint(w, `{"enabled":false}`)
+			return
+		}
+		_, _ = fmt.Fprint(w, seriesPayload)
 	})
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
 	m := NewModel(api.NewClient(srv.URL, http.Header{}), "test")
+
+	// Seed live GPU readings while monitoring is on.
 	msg := m.fetchPerformance()()
 	fm, ok := msg.(PerfFetchedMsg)
 	if !ok {
-		t.Fatalf("disabled server produced %T, want PerfFetchedMsg", msg)
+		t.Fatalf("enabled server produced %T, want PerfFetchedMsg", msg)
 	}
 	next, _ := m.Update(fm)
+	m = next.(*Model)
+	if len(m.gpuStats) == 0 {
+		t.Fatal("gpuStats not seeded before disabling")
+	}
+
+	// The server then reports monitoring disabled.
+	disable = true
+	msg = m.fetchPerformance()()
+	fm, ok = msg.(PerfFetchedMsg)
+	if !ok {
+		t.Fatalf("disabled server produced %T, want PerfFetchedMsg", msg)
+	}
+	next, _ = m.Update(fm)
 	m = next.(*Model)
 
 	if !m.perfDisabled {
 		t.Fatal("perfDisabled not set from enabled:false")
 	}
+	if len(m.gpuStats) != 0 || m.sysStat != nil {
+		t.Errorf("stale readings kept after disable: gpuStats=%v sysStat=%v", m.gpuStats, m.sysStat)
+	}
 	m.winW, m.winH = 100, 40
 	m.recalcVP(1)
 	if view := m.renderHardwareBody(); !strings.Contains(view, "disabled") {
 		t.Error("hardware view does not mention disabled monitoring")
+	}
+	if view := m.renderGPUCard(); !strings.Contains(view, "disabled") {
+		t.Error("status GPU card does not mention disabled monitoring")
 	}
 }
