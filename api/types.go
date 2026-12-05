@@ -266,10 +266,46 @@ type GpuStat struct {
 	PowerDrawW  float64 `json:"power_draw_w"`
 }
 
-// PerformanceResponse from GET /api/performance.
+// PerformanceResponse from GET /api/performance. Two server generations
+// share this type:
+//   - llama-swap v279+ serves a time-series shape (Enabled/Now/Devices/Series,
+//     timestamps as unix milliseconds, ?after= cursor in unix millis).
+//   - Older builds serve snapshot lists (SysStats/GpuStats, RFC3339 stamps,
+//     ?after= cursor in RFC3339).
+//
+// The legacy fields stay for backward compatibility; the series fields are
+// converted to SysStat/GpuStat by SysStatFromSeries/GpuStatsFromSeries.
 type PerformanceResponse struct {
-	SysStats []SysStat `json:"sys_stats"`
-	GpuStats []GpuStat `json:"gpu_stats"`
+	Enabled  *bool        `json:"enabled,omitempty"`
+	Now      int64        `json:"now,omitempty"`
+	Devices  []PerfDevice `json:"devices,omitempty"`
+	Series   []PerfSeries `json:"series,omitempty"`
+	SysStats []SysStat    `json:"sys_stats"`
+	GpuStats []GpuStat    `json:"gpu_stats"`
+}
+
+// PerfDevice is a monitored device in the v279+ /api/performance response.
+// Kind is one of "system", "cpu", "net", "gpu", "npu", "other". GPU devices
+// carry their PCI address as ID (e.g. "pci:0000:01:00.0").
+type PerfDevice struct {
+	ID    string `json:"id"`
+	Kind  string `json:"kind"`
+	Index int    `json:"index"`
+	Name  string `json:"name"`
+}
+
+// PerfSeries is one metric's sample history: parallel arrays of timestamps
+// (unix milliseconds) and values. Metric names for GPUs include gpu.util,
+// gpu.temp, gpu.fan, gpu.power, gpu.power.limit, gpu.mem.used, gpu.mem.total
+// (memory in bytes); for the system device load.1m/5m/15m, mem.*, swap.*;
+// for cpu devices cpu.util; for net devices net.recv/net.sent (bytes).
+type PerfSeries struct {
+	Device string    `json:"device"`
+	Metric string    `json:"metric"`
+	Unit   string    `json:"unit"`
+	Source string    `json:"source"`
+	T      []int64   `json:"t"`
+	V      []float64 `json:"v"`
 }
 
 // NetIOStat is a network I/O stat.

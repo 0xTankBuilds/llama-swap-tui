@@ -224,6 +224,12 @@ func (e *HTTPError) Error() string {
 
 // doJSON performs a GET request and decodes the JSON response into v.
 func (c *Client) doJSON(ctx context.Context, path string, v interface{}) error {
+	return c.doJSONStatuses(ctx, path, v, http.StatusOK)
+}
+
+// doJSONStatuses performs a GET request, accepting any of the given status
+// codes, and decodes the JSON response body into v.
+func (c *Client) doJSONStatuses(ctx context.Context, path string, v interface{}, okStatuses ...int) error {
 	url := c.BaseURL + path
 	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
@@ -241,7 +247,14 @@ func (c *Client) doJSON(ctx context.Context, path string, v interface{}) error {
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusOK {
+	ok := false
+	for _, s := range okStatuses {
+		if resp.StatusCode == s {
+			ok = true
+			break
+		}
+	}
+	if !ok {
 		return &HTTPError{Path: path, StatusCode: resp.StatusCode}
 	}
 
@@ -515,9 +528,12 @@ func (c *Client) GetHardware(ctx context.Context) (*HardwareSnapshot, error) {
 }
 
 // GetPerformance fetches historical performance data from /api/performance.
-// after is an RFC3339 timestamp echoed by a previous call; the server rejects
-// anything it cannot parse, so it MUST be percent-encoded — a raw "+" in the
-// UTC offset ("...+01:00") decodes to a space and yields HTTP 400.
+// after is echoed from a previous call: an RFC3339 timestamp for legacy
+// snapshot servers, or unix milliseconds for v279+ series servers (which
+// reject RFC3339 with HTTP 400). It MUST be percent-encoded — a raw "+" in a
+// UTC offset decodes to a space and yields HTTP 400. A 503 response (older
+// builds when performance.disabled: true) still carries {"enabled":false},
+// so it is decoded rather than returned as an error.
 func (c *Client) GetPerformance(ctx context.Context, after string) (*PerformanceResponse, error) {
 	q := url.Values{}
 	if after != "" {
@@ -528,7 +544,7 @@ func (c *Client) GetPerformance(ctx context.Context, after string) (*Performance
 		path += "?" + q.Encode()
 	}
 	var result PerformanceResponse
-	if err := c.doJSON(ctx, path, &result); err != nil {
+	if err := c.doJSONStatuses(ctx, path, &result, http.StatusOK, http.StatusServiceUnavailable); err != nil {
 		return nil, err
 	}
 	return &result, nil

@@ -285,7 +285,11 @@ func (m *Model) renderLivePerf() string {
 		Render("  "+strings.Repeat("-", barW+12)) + "\n")
 
 	if len(m.gpuStats) == 0 {
-		b.WriteString("  Waiting for GPU performance data...\n")
+		if m.perfDisabled {
+			b.WriteString("  Performance monitoring disabled in llama-swap\n")
+		} else {
+			b.WriteString("  Waiting for GPU performance data...\n")
+		}
 		return b.String()
 	}
 

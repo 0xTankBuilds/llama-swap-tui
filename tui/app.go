@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -227,7 +228,10 @@ type Model struct {
 	// Live performance (SSE perfsys / perfgpu + /api/performance polling)
 	sysStat    *api.SysStat
 	gpuStats   map[int]*api.GpuStat // latest per-GPU stats, keyed by GPU ID
-	perfCursor *time.Time           // last-seen perf timestamp, RFC3339 (?after=)
+	perfCursor *time.Time           // last-seen perf timestamp (?after= cursor: unix millis on v279+ series servers, RFC3339Nano on legacy)
+
+	perfSeriesMode bool // server answers /api/performance in the v279+ series shape
+	perfDisabled   bool // server reports performance monitoring is disabled
 
 	// Log source filter
 	logFilter logSourceFilter
@@ -705,10 +709,17 @@ func (m *Model) fetchHardware() tea.Cmd {
 // on SSE perf events.
 func (m *Model) fetchPerformance() tea.Cmd {
 	// Capture the cursor on the UI goroutine so the Cmd closure reads no
-	// shared state. RFC3339Nano preserves sub-second ordering within a poll.
+	// shared state. v279+ series servers want the cursor as unix millis and
+	// reject RFC3339 with HTTP 400; legacy snapshot servers want RFC3339Nano
+	// (sub-second ordering preserved within a poll). A zero cursor sends no
+	// after= at all — servers reject the epoch forms.
 	cursor := ""
-	if m.perfCursor != nil {
-		cursor = m.perfCursor.Format(time.RFC3339Nano)
+	if m.perfCursor != nil && !m.perfCursor.IsZero() {
+		if m.perfSeriesMode {
+			cursor = strconv.FormatInt(m.perfCursor.UnixMilli(), 10)
+		} else {
+			cursor = m.perfCursor.Format(time.RFC3339Nano)
+		}
 	}
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -724,6 +735,36 @@ func (m *Model) fetchPerformance() tea.Cmd {
 // applyPerformance merges new performance entries into the latest-stats
 // state. Runs in Update (UI goroutine).
 func (m *Model) applyPerformance(resp api.PerformanceResponse) {
+	if resp.Enabled != nil {
+		m.perfDisabled = !*resp.Enabled
+	}
+	if resp.IsSeriesFormat() {
+		m.perfSeriesMode = true
+		if sys := resp.SysStatFromSeries(); sys != nil {
+			m.sysStat = sys
+		}
+		if gpus := resp.GpuStatsFromSeries(); len(gpus) > 0 {
+			if m.gpuStats == nil {
+				m.gpuStats = make(map[int]*api.GpuStat)
+			}
+			for i := range gpus {
+				gs := gpus[i]
+				m.gpuStats[gs.ID] = &gs
+			}
+		}
+		if m.perfCursor == nil {
+			m.perfCursor = &time.Time{}
+		}
+		// Advance to the newest sample instant, never retreat (same rule as
+		// the legacy path: rewinding refetches the whole ring buffer).
+		if ms := resp.LatestMillis(); ms > 0 {
+			next := time.UnixMilli(ms).UTC()
+			if next.After(*m.perfCursor) {
+				m.perfCursor = &next
+			}
+		}
+		return
+	}
 	var lastSys, lastGpu time.Time
 	if n := len(resp.SysStats); n > 0 {
 		m.sysStat = &resp.SysStats[n-1]

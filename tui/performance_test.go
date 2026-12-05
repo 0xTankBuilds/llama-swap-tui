@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -183,5 +184,136 @@ func TestFetchPerformanceLive(t *testing.T) {
 	}
 	if len(m.gpuStats) == 0 {
 		t.Fatal("gpuStats not seeded after second poll")
+	}
+}
+
+// seriesPayload is a minimal v279+ /api/performance response: devices +
+// series arrays with unix-millisecond timestamps, no legacy snapshot fields.
+const seriesPayload = `{"enabled":true,"now":1796461509764,
+ "devices":[{"id":"system","kind":"system","index":0,"name":"system"},
+            {"id":"pci:0000:01:00.0","kind":"gpu","index":0,"name":"RTX 3080"}],
+ "series":[{"device":"pci:0000:01:00.0","metric":"gpu.util","unit":"percent","source":"nvidia-smi","t":[1796461504764,1796461509764],"v":[10,89]},
+           {"device":"pci:0000:01:00.0","metric":"gpu.mem.total","unit":"bytes","source":"nvidia-smi","t":[1796461509764],"v":[21474836480]},
+           {"device":"pci:0000:01:00.0","metric":"gpu.mem.used","unit":"bytes","source":"nvidia-smi","t":[1796461509764],"v":[19159580672]},
+           {"device":"system","metric":"load.1m","unit":"","source":"sysmon","t":[1796461509764],"v":[0.97]}]}`
+
+// TestPerformanceSeriesCursorIsUnixMillis guards the v279 regression: the
+// server switched /api/performance to the series shape and now rejects an
+// RFC3339 ?after= with HTTP 400 ("invalid 'after', use unix milliseconds").
+// Sending RFC3339 made every poll after the first fail silently (FetchErrMsg
+// is discarded), so the GPU sections rendered blank forever.
+func TestPerformanceSeriesCursorIsUnixMillis(t *testing.T) {
+	var seen []string
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/performance", func(w http.ResponseWriter, r *http.Request) {
+		after := r.URL.Query().Get("after")
+		seen = append(seen, after)
+		if after != "" {
+			if _, err := time.Parse(time.RFC3339, after); err == nil {
+				// A numeric cursor also parses fine as a number; only reject
+				// anything that is not pure digits, like the real v279 server.
+				http.Error(w, `{"error":{"message":"invalid 'after', use unix milliseconds"}}`, http.StatusBadRequest)
+				return
+			}
+		}
+		_, _ = fmt.Fprint(w, seriesPayload)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	m := NewModel(api.NewClient(srv.URL, http.Header{}), "test")
+	for poll := 1; poll <= 3; poll++ {
+		msg := m.fetchPerformance()()
+		fm, ok := msg.(PerfFetchedMsg)
+		if !ok {
+			t.Fatalf("poll %d did not fetch: %T", poll, msg)
+		}
+		next, _ := m.Update(fm)
+		m = next.(*Model)
+	}
+
+	if len(seen) != 3 {
+		t.Fatalf("server saw %d requests, want 3", len(seen))
+	}
+	if seen[0] != "" {
+		t.Errorf("first poll sent after=%q, want empty", seen[0])
+	}
+	for _, a := range seen[1:] {
+		if a == "" {
+			t.Fatal("cursor not sent after series poll")
+		}
+		if strings.ContainsAny(a, "-T:+Z") {
+			t.Errorf("series cursor %q is not unix millis — v279 rejects it with 400", a)
+			continue
+		}
+		if a != "1796461509764" {
+			t.Errorf("cursor = %q, want newest sample 1796461509764", a)
+		}
+	}
+	if !m.perfSeriesMode {
+		t.Error("perfSeriesMode not set after series response")
+	}
+	if len(m.gpuStats) != 1 || m.gpuStats[0] == nil || m.gpuStats[0].GpuUtilPct != 89 {
+		t.Errorf("gpuStats not populated from series: %+v", m.gpuStats)
+	}
+	if m.sysStat == nil || m.sysStat.LoadAvg1 != 0.97 {
+		t.Errorf("sysStat not populated from series: %+v", m.sysStat)
+	}
+}
+
+// TestPerformanceSeriesStalePollKeepsStats guards the incremental-poll merge:
+// a ?after= response with no fresh samples must not wipe known GPU stats.
+func TestPerformanceSeriesStalePollKeepsStats(t *testing.T) {
+	m := NewModel(api.NewClient("http://unused", http.Header{}), "test")
+	var resp api.PerformanceResponse
+	if err := json.Unmarshal([]byte(seriesPayload), &resp); err != nil {
+		t.Fatalf("fixture: %v", err)
+	}
+	m.applyPerformance(resp)
+	if len(m.gpuStats) != 1 {
+		t.Fatalf("gpuStats not seeded: %+v", m.gpuStats)
+	}
+
+	// Next poll: same devices, no samples in the window.
+	m.applyPerformance(api.PerformanceResponse{
+		Devices: resp.Devices,
+	})
+	if m.gpuStats[0] == nil || m.gpuStats[0].GpuUtilPct != 89 {
+		t.Errorf("stale poll clobbered GPU stats: %+v", m.gpuStats[0])
+	}
+	if got := m.perfCursor.UnixMilli(); got != 1796461509764 {
+		t.Errorf("cursor rewound to %d, want 1796461509764", got)
+	}
+}
+
+// TestPerformanceDisabledIsSurfaced covers the known gap where a server with
+// performance.disabled: true answered 503 {"enabled": false}: the error was
+// discarded and the UI showed a blank GPU card forever. Now the 503 body is
+// decoded and the sections say why.
+func TestPerformanceDisabledIsSurfaced(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/performance", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = fmt.Fprint(w, `{"enabled":false}`)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	m := NewModel(api.NewClient(srv.URL, http.Header{}), "test")
+	msg := m.fetchPerformance()()
+	fm, ok := msg.(PerfFetchedMsg)
+	if !ok {
+		t.Fatalf("disabled server produced %T, want PerfFetchedMsg", msg)
+	}
+	next, _ := m.Update(fm)
+	m = next.(*Model)
+
+	if !m.perfDisabled {
+		t.Fatal("perfDisabled not set from enabled:false")
+	}
+	m.winW, m.winH = 100, 40
+	m.recalcVP(1)
+	if view := m.renderHardwareBody(); !strings.Contains(view, "disabled") {
+		t.Error("hardware view does not mention disabled monitoring")
 	}
 }
