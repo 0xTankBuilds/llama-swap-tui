@@ -251,8 +251,11 @@ func (m *Model) renderGPUCard() string {
 
 	if len(m.gpuStats) == 0 {
 		msg := "  Waiting for GPU performance data..."
-		if m.perfDisabled {
+		switch {
+		case m.perfDisabled:
 			msg = "  Performance monitoring disabled in llama-swap"
+		case m.perfGpuPaused:
+			msg = "  GPU monitoring paused until a model is loaded"
 		}
 		b.WriteString(lipgloss.NewStyle().
 			Foreground(lipgloss.Color(colorTextTertiary)).

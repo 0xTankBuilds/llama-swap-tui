@@ -9,10 +9,13 @@ import (
 // denominators the snapshot types (and the UI) use.
 const bytesPerMB = 1024 * 1024
 
-// IsSeriesFormat reports whether the response uses the v279+ time-series
-// shape instead of the legacy sys_stats/gpu_stats snapshot lists.
+// IsSeriesFormat reports whether the response uses the time-series shape
+// instead of the legacy sys_stats/gpu_stats snapshot lists. Now and
+// WaitingForModel are series-only fields, so they still identify the server
+// generation when the history is empty — e.g. the first poll after llama-swap
+// restarted with no model loaded.
 func (r *PerformanceResponse) IsSeriesFormat() bool {
-	return len(r.Devices) > 0 || len(r.Series) > 0
+	return len(r.Devices) > 0 || len(r.Series) > 0 || r.Now > 0 || r.WaitingForModel != nil
 }
 
 // IsDisabled reports whether the server explicitly says performance

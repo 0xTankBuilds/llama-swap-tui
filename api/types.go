@@ -282,6 +282,10 @@ type PerformanceResponse struct {
 	Series   []PerfSeries `json:"series,omitempty"`
 	SysStats []SysStat    `json:"sys_stats"`
 	GpuStats []GpuStat    `json:"gpu_stats"`
+	// WaitingForModel lists the monitors llama-swap paused until a model is
+	// loaded (the default unless performance.disableIdlePause is set). Their
+	// series stop, so an incremental poll carries no fresh readings for them.
+	WaitingForModel []string `json:"waitingForModel"`
 }
 
 // PerfDevice is a monitored device in the v279+ /api/performance response.

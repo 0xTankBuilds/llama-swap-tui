@@ -63,6 +63,12 @@ func TestPerformanceResponseDetectsSeriesFormat(t *testing.T) {
 	if empty.IsSeriesFormat() {
 		t.Error("empty response misdetected as series")
 	}
+	// A series server whose history is empty still carries now/waitingForModel;
+	// the TUI needs the generation to process a paused GPU monitor.
+	emptyHistory := PerformanceResponse{Now: 1796461509764, WaitingForModel: []string{}}
+	if !emptyHistory.IsSeriesFormat() {
+		t.Error("empty series response (now/waitingForModel only) not detected")
+	}
 }
 
 func mergeGpus(t *testing.T, resp *PerformanceResponse) map[int]*GpuStat {

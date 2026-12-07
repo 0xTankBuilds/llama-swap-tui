@@ -253,6 +253,13 @@ type Model struct {
 	gpuStats   map[int]*api.GpuStat // latest per-GPU stats, keyed by GPU ID
 	perfCursor *time.Time           // last-seen perf timestamp (?after= cursor: unix millis on v279+ series servers, RFC3339Nano on legacy)
 
+	// perfGpuSource records which monitor (nvidia-smi, rocm-smi, ...) provided
+	// each cached GPU's latest series, so readings from a monitor that
+	// llama-swap paused while idle can be dropped instead of rendered as
+	// current. perfGpuPaused is true while any GPU monitor is paused.
+	perfGpuSource map[int]string
+	perfGpuPaused bool
+
 	perfSeriesMode bool   // server answers /api/performance in the v279+ series shape
 	perfDisabled   bool   // server reports performance monitoring is disabled
 	perfGen        uint64 // bumped whenever the perf baseline resets (disabled reply, cursor rejection); replies from older generations are stale (polls overlap: 1s tick, 10s timeout, no in-flight guard) and must not resurrect cleared state
@@ -812,6 +819,8 @@ func (m *Model) applyPerformance(resp api.PerformanceResponse) {
 		// cannot touch the model.
 		m.sysStat = nil
 		m.gpuStats = nil
+		m.perfGpuSource = nil
+		m.perfGpuPaused = false
 		m.perfCursor = nil
 		m.perfGen++
 		return
@@ -823,6 +832,7 @@ func (m *Model) applyPerformance(resp api.PerformanceResponse) {
 			m.gpuStats = make(map[int]*api.GpuStat)
 		}
 		resp.MergeGpuStats(m.gpuStats)
+		m.applyGpuPause(&resp)
 		if m.perfCursor == nil {
 			m.perfCursor = &time.Time{}
 		}
@@ -836,6 +846,7 @@ func (m *Model) applyPerformance(resp api.PerformanceResponse) {
 		}
 		return
 	}
+	m.applyGpuPause(&resp)
 	var lastSys, lastGpu time.Time
 	// (Disabled replies returned above: their bodies can never reseed,
 	// legacy or series.)
@@ -869,6 +880,81 @@ func (m *Model) applyPerformance(resp api.PerformanceResponse) {
 		}
 	}
 	m.perfCursor = &next
+}
+
+// applyGpuPause drops cached GPU readings whose monitor llama-swap paused
+// while no model is loaded (the default unless performance.disableIdlePause
+// is set). A paused monitor appends no samples, so an incremental ?after=
+// poll carries no series for it and MergeGpuStats deliberately keeps the last
+// value for every field without a fresh sample. Without this, a llama-swap
+// restart with no model loaded left the tabs showing the pre-restart usage as
+// current until a model load resumed the monitor. WaitingForModel is the
+// server's explicit list of paused monitors; a GPU's source is the monitor
+// named on its series (nvidia-smi, rocm-smi, lactd, ...).
+func (m *Model) applyGpuPause(resp *api.PerformanceResponse) {
+	m.perfGpuPaused = false
+	if m.perfGpuSource == nil {
+		m.perfGpuSource = make(map[int]string)
+	}
+	gpuIndex := make(map[string]int, len(resp.Devices))
+	for _, d := range resp.Devices {
+		if d.Kind == "gpu" {
+			gpuIndex[d.ID] = d.Index
+		}
+	}
+	waiting := make(map[string]bool, len(resp.WaitingForModel))
+	for _, name := range resp.WaitingForModel {
+		waiting[name] = true
+	}
+	// sysmon reads no GPUs; any other paused monitor can own GPU series.
+	for name := range waiting {
+		if name != "sysmon" {
+			m.perfGpuPaused = true
+			break
+		}
+	}
+
+	paused := make(map[int]bool)
+	seen := make(map[int]bool)
+	for _, s := range resp.Series {
+		idx, ok := gpuIndex[s.Device]
+		if !ok || !strings.HasPrefix(s.Metric, "gpu.") {
+			continue
+		}
+		seen[idx] = true
+		if waiting[s.Source] {
+			paused[idx] = true
+			continue
+		}
+		// Remember the monitor even while nothing is paused: a later reply
+		// may omit this device once its monitor pauses.
+		m.perfGpuSource[idx] = s.Source
+	}
+	if len(waiting) == 0 {
+		return
+	}
+	// A paused device vanishes from the incremental response altogether, so
+	// match the cached source rather than the current series.
+	for idx, src := range m.perfGpuSource {
+		if waiting[src] {
+			paused[idx] = true
+		}
+	}
+	for idx := range paused {
+		delete(m.gpuStats, idx)
+		delete(m.perfGpuSource, idx)
+	}
+	// A cached reading with no recorded source and no series in this reply
+	// (the TUI started while the server was already idle, or the reading
+	// predates source tracking) cannot be trusted while a GPU monitor is
+	// paused.
+	if m.perfGpuPaused {
+		for idx := range m.gpuStats {
+			if _, known := m.perfGpuSource[idx]; !known && !seen[idx] {
+				delete(m.gpuStats, idx)
+			}
+		}
+	}
 }
 
 // parsePerfTime turns a server timestamp into an instant, tolerating absent or

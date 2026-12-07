@@ -287,6 +287,69 @@ func TestPerformanceSeriesStalePollKeepsStats(t *testing.T) {
 	}
 }
 
+// TestPerformanceIdlePauseDropsFrozenGpuStats reproduces the post-restart
+// freeze: llama-swap keeps system history but pauses GPU monitors while no
+// model is loaded, so an incremental poll carries no GPU series at all. The
+// cached pre-restart reading must not keep rendering as current usage until a
+// model load resumes the monitor.
+func TestPerformanceIdlePauseDropsFrozenGpuStats(t *testing.T) {
+	m := NewModel(api.NewClient("http://unused", http.Header{}), "test")
+	var seeded api.PerformanceResponse
+	if err := json.Unmarshal([]byte(seriesPayload), &seeded); err != nil {
+		t.Fatalf("fixture: %v", err)
+	}
+	m.applyPerformance(seeded)
+	if len(m.gpuStats) != 1 {
+		t.Fatalf("gpuStats not seeded: %+v", m.gpuStats)
+	}
+
+	// After the restart system monitoring is still running, but nvidia-smi
+	// waits for a model, so the reply has no GPU series.
+	m.applyPerformance(api.PerformanceResponse{
+		Now:             seeded.Now + 60_000,
+		Devices:         []api.PerfDevice{{ID: "system", Kind: "system", Index: 0, Name: "system"}},
+		Series:          []api.PerfSeries{{Device: "system", Metric: "load.1m", Source: "sysmon", T: []int64{seeded.Now + 60_000}, V: []float64{0.1}}},
+		WaitingForModel: []string{"nvidia-smi"},
+	})
+
+	if len(m.gpuStats) != 0 {
+		t.Fatalf("stale GPU reading survived idle pause: %+v", m.gpuStats)
+	}
+	if !m.perfGpuPaused {
+		t.Error("perfGpuPaused not set while a GPU monitor waits for a model")
+	}
+	m.winW, m.winH = 100, 40
+	m.recalcVP(1)
+	if view := m.renderHardwareBody(); !strings.Contains(view, "paused until a model is loaded") {
+		t.Error("hardware view does not explain the paused GPU monitor")
+	}
+	if view := m.renderGPUCard(); !strings.Contains(view, "paused until a model is loaded") {
+		t.Error("status GPU card does not explain the paused GPU monitor")
+	}
+}
+
+// TestPerformanceIdlePauseKeepsOtherGpuMonitor guards the source match: a
+// paused monitor must not wipe readings from a GPU monitor that is still
+// running (disableIdlePause, or a different monitor per device).
+func TestPerformanceIdlePauseKeepsOtherGpuMonitor(t *testing.T) {
+	m := NewModel(api.NewClient("http://unused", http.Header{}), "test")
+	var seeded api.PerformanceResponse
+	if err := json.Unmarshal([]byte(seriesPayload), &seeded); err != nil {
+		t.Fatalf("fixture: %v", err)
+	}
+	m.applyPerformance(seeded)
+
+	// rocm-smi waits for a model, but the cached GPU came from nvidia-smi.
+	m.applyPerformance(api.PerformanceResponse{
+		Now:             seeded.Now + 60_000,
+		Devices:         []api.PerfDevice{{ID: "system", Kind: "system", Index: 0, Name: "system"}},
+		WaitingForModel: []string{"rocm-smi"},
+	})
+	if m.gpuStats[0] == nil || m.gpuStats[0].GpuUtilPct != 89 {
+		t.Errorf("running GPU monitor's reading was dropped: %+v", m.gpuStats[0])
+	}
+}
+
 // TestPerformanceDisabledIsSurfaced covers the known gap where a server with
 // performance.disabled: true answered 503 {"enabled": false}: the error was
 // discarded and the UI showed a blank GPU card forever. Now the 503 body is
