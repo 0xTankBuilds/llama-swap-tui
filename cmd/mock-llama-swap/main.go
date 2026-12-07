@@ -137,8 +137,18 @@ const mockCaptureID = "26112716-a7Kq"
 // completion whose prompt the smoke test asserts on.
 const mockCaptureReqBody = `{"model":"smoke-gemma","messages":[{"role":"user","content":"smoke test prompt"}],"stream":false}`
 
-// mockCaptureRespBody is the response body of the canned capture.
-const mockCaptureRespBody = `{"id":"chatcmpl-smoke","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"smoke test reply"},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":8,"total_tokens":20}}`
+// mockCaptureRespBody is the response body of the canned capture. The
+// output runs for mockCaptureOutputLines lines so the detail panel
+// overflows the smoke-test viewport and the script can assert that
+// End/Home really scroll it.
+var mockCaptureRespBody = fmt.Sprintf(
+	`{"id":"chatcmpl-smoke","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"smoke test reply\n%ssmoke output tail"},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":8,"total_tokens":20}}`,
+	strings.Repeat(`filler output line\n`, mockCaptureOutputLines),
+)
+
+// mockCaptureOutputLines is how many filler lines precede the tail marker
+// in mockCaptureRespBody: comfortably more than a 32-row pane.
+const mockCaptureOutputLines = 60
 
 // mockActivityJSON is the one activity row the mock serves: a chat
 // completion with a capture, so the smoke test can open the detail view.

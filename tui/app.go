@@ -222,6 +222,14 @@ type Model struct {
 	// detail is the expanded capture panel for the selected activity
 	// row (issue #26); nil when closed.
 	detail *activityDetail
+	// activityDetailTop is the viewport line where the capture panel
+	// starts; renderActivityView refreshes it on every frame.
+	activityDetailTop int
+	// detailScrollToTop asks View to scroll the capture panel's first
+	// line to the top once the content including it has been set. The
+	// panel renders below the table, often past the bottom of the
+	// viewport, so opening it must move the reader there.
+	detailScrollToTop bool
 	// captureGen counts capture fetches started, so each open of a row
 	// gets a distinct generation (see activityDetail.generation).
 	captureGen int
@@ -443,6 +451,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.detail.prompts = parseCapture(*msg.capture)
+		m.detailScrollToTop = true
 		return m, nil
 
 	case HardwareFetchedMsg:
@@ -579,6 +588,7 @@ func (m *Model) View() string {
 		b.WriteString(m.renderModelsView())
 	case tabActivity:
 		m.vp.SetContent(m.renderActivityView())
+		m.scrollToDetailTop()
 		b.WriteString(m.vp.View())
 	case tabHardware:
 		m.vp.SetContent(m.renderHardwareBody())
@@ -1098,6 +1108,33 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 	}
 
+	// The expanded capture panel is a reading view: while it is open the
+	// scrolling keys move the panel, not the row selection or the
+	// activity pager (which would otherwise change page under the reader).
+	// Esc (below) closes it and returns to the table.
+	if m.tab == tabActivity && m.detail != nil {
+		switch msg.String() {
+		case "j", "down", "ctrl+j":
+			m.scrollActivityDetail(1)
+			return m, nil
+		case "k", "up", "ctrl+k":
+			m.scrollActivityDetail(-1)
+			return m, nil
+		case "pgdown", "ctrl+d":
+			m.scrollActivityDetail(m.vp.Height)
+			return m, nil
+		case "pgup", "ctrl+u":
+			m.scrollActivityDetail(-m.vp.Height)
+			return m, nil
+		case "home":
+			m.vp.SetYOffset(m.activityDetailTop)
+			return m, nil
+		case "end":
+			m.vp.GotoBottom()
+			return m, nil
+		}
+	}
+
 	// The tab may change below; the detail panel belongs to the
 	// Activity tab, so leaving it closes the panel.
 	prevTab := m.tab
@@ -1214,17 +1251,6 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, m.modelScrollUp()
 		case tabProfiles:
 			m.profileScrollUp()
-		}
-	case "ctrl+j":
-		// Scroll the open capture detail down. j/k move the selection
-		// and close the panel, and pgup/pgdown change the page, so the
-		// detail gets its own binding.
-		if m.tab == tabActivity && m.detail != nil {
-			m.vp.ScrollDown(1)
-		}
-	case "ctrl+k":
-		if m.tab == tabActivity && m.detail != nil {
-			m.vp.ScrollUp(1)
 		}
 	case "esc":
 		if m.detail != nil {
@@ -1432,8 +1458,9 @@ func (m *Model) renderHelpOverlay() string {
 				"  r                Refresh current tab\n" +
 				"  1-5              Switch tabs\n" +
 				"  tab / shift+tab  Next / prev tab\n\n" +
-				"  Activity (2):  j/k select row  enter=details  ctrl+j/k scroll details\n" +
-				"                  pgup/pgdown pages  ←/→ h-scroll\n" +
+				"  Activity (2):  j/k select row  enter=details  ←/→ h-scroll\n" +
+				"                  details: j/k or ctrl+j/k scroll  home/end\n" +
+				"                  pgup/pgdn page (rows when closed)\n" +
 				"  Models (3):    j/k navigate  l=load  L=name  u=unload  x=cancel\n" +
 				"                  pgup/pgdown scroll activity rows\n" +
 				"  Hardware (4):  j/k scroll  pgup/pgdown pages  r refresh\n" +

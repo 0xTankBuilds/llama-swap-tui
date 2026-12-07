@@ -254,8 +254,122 @@ func TestActivityDetailKeyboardScroll(t *testing.T) {
 		t.Errorf("ctrl+j with detail closed: YOffset = %d, want 0", m.vp.YOffset)
 	}
 
-	if !strings.Contains(m.renderHelpOverlay(), "ctrl+j/k") {
+	if !strings.Contains(m.renderHelpOverlay(), "details: j/k") {
 		t.Error("help overlay does not document the detail scroll keys")
+	}
+}
+
+func pageDownKey() tea.KeyMsg { return tea.KeyMsg(tea.Key{Type: tea.KeyPgDown}) }
+func pageUpKey() tea.KeyMsg   { return tea.KeyMsg(tea.Key{Type: tea.KeyPgUp}) }
+func homeKey() tea.KeyMsg     { return tea.KeyMsg(tea.Key{Type: tea.KeyHome}) }
+func endKey() tea.KeyMsg      { return tea.KeyMsg(tea.Key{Type: tea.KeyEnd}) }
+
+// renderActivityFrame renders the Activity tab the way View does: set the
+// viewport content, then apply any pending scroll to the capture panel.
+func renderActivityFrame(m *Model) {
+	m.vp.SetContent(m.renderActivityView())
+	m.scrollToDetailTop()
+}
+
+// newTallDetailTestModel builds an Activity tab whose table is taller than
+// the viewport, so the capture panel starts below the fold when opened.
+func newTallDetailTestModel(t *testing.T, client *api.Client) *Model {
+	t.Helper()
+	m := newDetailTestModel(client)
+	rows := make([]api.ActivityLogEntry, 40)
+	for i := range rows {
+		rows[i] = api.ActivityLogEntry{
+			ID: i + 1, Timestamp: time.Now(), Model: "smoke-gemma",
+			ReqPath: "/v1/chat/completions", RespStatusCode: 200,
+		}
+	}
+	rows[0].HasCapture = true
+	rows[0].CaptureID = detailTestCaptureID
+	m.activityPage.Data = rows
+	m.activityPage.Total = len(rows)
+	m.vp.Width = 100
+	m.vp.Height = 8
+	return m
+}
+
+func TestActivityDetailOpensAtPanelTop(t *testing.T) {
+	_, client := detailTestServer(t)
+	m := newTallDetailTestModel(t, client)
+	openDetail(t, m)
+
+	// Before the jump the panel starts far below the visible rows.
+	m.vp.SetContent(m.renderActivityView())
+	if m.activityDetailTop <= m.vp.Height {
+		t.Fatalf("activityDetailTop = %d, want the panel below the first screen", m.activityDetailTop)
+	}
+
+	renderActivityFrame(m)
+	if m.vp.YOffset != m.activityDetailTop {
+		t.Fatalf("detail open: YOffset = %d, want panel top %d", m.vp.YOffset, m.activityDetailTop)
+	}
+	if first := strings.Split(m.vp.View(), "\n")[0]; !strings.Contains(first, "Request #1") {
+		t.Errorf("panel header is not the first visible line: %q", first)
+	}
+}
+
+func TestActivityDetailScrollKeys(t *testing.T) {
+	_, client := detailTestServer(t)
+	m := newTallDetailTestModel(t, client)
+	openDetail(t, m)
+	renderActivityFrame(m)
+
+	base := m.vp.YOffset
+	if base != m.activityDetailTop {
+		t.Fatalf("YOffset = %d, want panel top %d", base, m.activityDetailTop)
+	}
+
+	m.pressKey(t, runeKey('j'))
+	if m.vp.YOffset != base+1 {
+		t.Errorf("j: YOffset = %d, want %d", m.vp.YOffset, base+1)
+	}
+	if m.detail == nil {
+		t.Error("j closed the detail, want it open")
+	}
+	m.pressKey(t, runeKey('k'))
+	if m.vp.YOffset != base {
+		t.Errorf("k: YOffset = %d, want %d", m.vp.YOffset, base)
+	}
+
+	m.pressKey(t, pageDownKey())
+	down := m.vp.YOffset
+	if down <= base {
+		t.Errorf("pgdown: YOffset = %d, want it to advance past %d", down, base)
+	}
+	m.pressKey(t, pageUpKey())
+	if want := max(0, down-m.vp.Height); m.vp.YOffset != want {
+		t.Errorf("pgup: YOffset = %d, want %d", m.vp.YOffset, want)
+	}
+
+	m.pressKey(t, endKey())
+	if !m.vp.AtBottom() {
+		t.Errorf("end: YOffset = %d, want the bottom of the capture", m.vp.YOffset)
+	}
+	m.pressKey(t, homeKey())
+	if m.vp.YOffset != m.activityDetailTop {
+		t.Errorf("home: YOffset = %d, want panel top %d", m.vp.YOffset, m.activityDetailTop)
+	}
+}
+
+func TestActivityDetailCloseReturnsToTable(t *testing.T) {
+	_, client := detailTestServer(t)
+	m := newTallDetailTestModel(t, client)
+	openDetail(t, m)
+	renderActivityFrame(m)
+	m.pressKey(t, endKey())
+
+	m.pressKey(t, escKey())
+	if m.detail != nil {
+		t.Fatal("esc: detail still open")
+	}
+	rowLine := m.activityTableStartLine() + m.activitySelected
+	if rowLine < m.vp.YOffset || rowLine >= m.vp.YOffset+m.vp.Height {
+		t.Errorf("after esc: selected row %d not visible (YOffset %d, height %d)",
+			rowLine, m.vp.YOffset, m.vp.Height)
 	}
 }
 func escKey() tea.KeyMsg { return tea.KeyMsg(tea.Key{Type: tea.KeyEsc}) }
@@ -364,6 +478,8 @@ func TestActivityDetailClosesOnSelectionMove(t *testing.T) {
 	m := newDetailTestModel(client)
 	openDetail(t, m)
 
+	// j/k scroll the open panel, so close it first to move the selection.
+	m.pressKey(t, escKey())
 	m.pressKey(t, runeKey('j'))
 	if m.detail != nil {
 		t.Error("moving selection: detail still open, want closed")

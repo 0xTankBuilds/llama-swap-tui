@@ -30,6 +30,10 @@ func (m *Model) renderActivityView() string {
 	raw := m.renderActivityBody()
 	view := hScrollLines(raw, m.activityOffset(), m.vp.Width)
 	if m.detail != nil {
+		// Remember where the panel starts in the viewport: it is
+		// appended after the table, so on open View scrolls its first
+		// line to the top (see scrollToDetailTop).
+		m.activityDetailTop = strings.Count(view, "\n")
 		view += hScrollLines(m.renderActivityDetail(), 0, m.vp.Width)
 	}
 	return view
@@ -358,9 +362,37 @@ type activityDetail struct {
 	prompts    captureDetail
 }
 
-// closeActivityDetail closes the expanded capture panel, if open.
+// closeActivityDetail closes the expanded capture panel, if open, and
+// brings the selected row back into view: reading the panel scrolls the
+// shared viewport far past the table.
 func (m *Model) closeActivityDetail() {
+	if m.detail == nil {
+		return
+	}
 	m.detail = nil
+	m.detailScrollToTop = false
+	m.ensureActivitySelectedVisible()
+}
+
+// scrollToDetailTop scrolls the viewport so the capture panel's first line
+// is at the top. It runs after the content has been set, because setting
+// content clamps an offset that points past it.
+func (m *Model) scrollToDetailTop() {
+	if !m.detailScrollToTop || m.detail == nil {
+		return
+	}
+	m.vp.SetYOffset(m.activityDetailTop)
+	m.detailScrollToTop = false
+}
+
+// scrollActivityDetail moves the open capture panel by n lines (negative
+// scrolls up). The panel shares the viewport with the activity table, so
+// this scrolls past the table into the captured prompt and output.
+func (m *Model) scrollActivityDetail(n int) {
+	if m.detail == nil {
+		return
+	}
+	m.vp.SetYOffset(m.vp.YOffset + n)
 }
 
 // toggleActivityDetail opens the expanded capture panel for the
@@ -372,7 +404,7 @@ func (m *Model) toggleActivityDetail() tea.Cmd {
 	}
 	entry := m.activityPage.Data[m.activitySelected]
 	if m.detail != nil && m.detail.entryID == entry.ID {
-		m.detail = nil
+		m.closeActivityDetail()
 		return nil
 	}
 	d := &activityDetail{
@@ -382,6 +414,7 @@ func (m *Model) toggleActivityDetail() tea.Cmd {
 		time:      entry.Timestamp.Local().Format("15:04:05"),
 	}
 	m.detail = d
+	m.detailScrollToTop = true
 	if !entry.HasCapture || entry.CaptureID == "" {
 		d.noCapture = true
 		return nil
@@ -470,7 +503,7 @@ func (m *Model) syncDetailWithPage() {
 			return
 		}
 	}
-	m.detail = nil
+	m.closeActivityDetail()
 }
 
 // renderActivityDetail renders the expanded capture panel for the
@@ -509,7 +542,7 @@ func (m *Model) renderActivityDetail() string {
 	}
 	b.WriteString(lipgloss.NewStyle().
 		Foreground(lipgloss.Color(colorTextTertiary)).
-		Render("  (esc to close)"))
+		Render("  (j/k: scroll · pgup/pgdn: page · home/end · esc: close)"))
 	b.WriteString("\n")
 	return b.String()
 }
