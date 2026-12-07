@@ -448,6 +448,27 @@ func TestActivityDetailToggleEnter(t *testing.T) {
 	}
 }
 
+func TestActivityDetailBlockedWhileErrorShown(t *testing.T) {
+	_, client := detailTestServer(t)
+	m := newDetailTestModel(client)
+	m.errMsg = "sse boom"
+
+	cmd := m.pressKey(t, enterKey())
+	if cmd != nil {
+		t.Error("Enter while the tab shows an error: want no fetch Cmd")
+	}
+	if m.detail != nil {
+		t.Error("Enter while the tab shows an error opened the detail")
+	}
+
+	// Once SSE recovers and the error clears, the panel opens normally.
+	m.errMsg = ""
+	openDetail(t, m)
+	if m.detail == nil {
+		t.Error("Enter after recovery: detail not open")
+	}
+}
+
 func TestActivityDetailCacheInvalidatedOnLoad(t *testing.T) {
 	_, client := detailTestServer(t)
 	m := newDetailTestModel(client)
