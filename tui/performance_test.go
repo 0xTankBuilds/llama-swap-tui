@@ -553,6 +553,45 @@ func TestPerformanceIdlePauseDropsGpuWhenLastOwnerPauses(t *testing.T) {
 	}
 }
 
+// TestPerformanceIdlePauseRejectsMalformedOwner guards ownership updates: a
+// malformed series is rejected by MergeGpuStats (latest's length check), so it
+// must not become the owner of the cached value either. Otherwise a paused
+// nvidia-smi temperature would be retained as if lactd reported it.
+func TestPerformanceIdlePauseRejectsMalformedOwner(t *testing.T) {
+	m := NewModel(api.NewClient("http://unused", http.Header{}), "test")
+	const gpuID = "pci:0000:01:00.0"
+	m.applyPerformance(api.PerformanceResponse{
+		Now:     1796461509764,
+		Devices: []api.PerfDevice{{ID: gpuID, Kind: "gpu", Index: 0, Name: "NVIDIA"}},
+		Series: []api.PerfSeries{
+			{Device: gpuID, Metric: "gpu.util", Source: "nvidia-smi", T: []int64{1796461509764}, V: []float64{89}},
+			{Device: gpuID, Metric: "gpu.temp", Source: "nvidia-smi", T: []int64{1796461509764}, V: []float64{65}},
+		},
+	})
+
+	m.applyPerformance(api.PerformanceResponse{
+		Now:     1796461569764,
+		Devices: []api.PerfDevice{{ID: gpuID, Kind: "gpu", Index: 0, Name: "NVIDIA"}},
+		Series: []api.PerfSeries{
+			{Device: gpuID, Metric: "gpu.util", Source: "lactd", T: []int64{1796461569764}, V: []float64{42}},
+			// Malformed: T has two entries, V one. latest rejects it.
+			{Device: gpuID, Metric: "gpu.temp", Source: "lactd", T: []int64{1796461569764, 1796461569765}, V: []float64{70}},
+		},
+		WaitingForModel: []string{"nvidia-smi"},
+	})
+
+	gs := m.gpuStats[0]
+	if gs == nil {
+		t.Fatal("running lactd util was dropped")
+	}
+	if gs.GpuUtilPct != 42 {
+		t.Errorf("lactd util = %v, want 42", gs.GpuUtilPct)
+	}
+	if gs.TempC != 0 || gpuMetricAvailable(gs, "gpu.temp") {
+		t.Errorf("malformed sample stole ownership; stale temp survived: %+v", gs)
+	}
+}
+
 // TestPerformanceStalePausedReplyDoesNotEvictFreshGpu guards overlapping
 // polls: a paused reply issued before a running reply can arrive after it.
 // The late reply must not delete the newer GPU reading (the cursor has moved

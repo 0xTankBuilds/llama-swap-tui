@@ -920,12 +920,6 @@ func (m *Model) applyGpuPause(resp *api.PerformanceResponse) {
 	if m.perfGpuSources == nil {
 		m.perfGpuSources = make(map[int]map[string]string)
 	}
-	gpuIndex := make(map[string]int, len(resp.Devices))
-	for _, d := range resp.Devices {
-		if d.Kind == "gpu" {
-			gpuIndex[d.ID] = d.Index
-		}
-	}
 	waiting := make(map[string]bool, len(resp.WaitingForModel))
 	for _, name := range resp.WaitingForModel {
 		waiting[name] = true
@@ -940,17 +934,31 @@ func (m *Model) applyGpuPause(resp *api.PerformanceResponse) {
 
 	// Record ownership for every metric this reply carries, including paused
 	// monitors: their tail samples still identify the fields that must go.
-	for _, s := range resp.Series {
-		idx, ok := gpuIndex[s.Device]
-		if !ok || !isGpuMetric(s.Metric) {
+	// Match the first series per (device, metric), exactly like MergeGpuStats'
+	// latest(), and only when its arrays pair a timestamp with a value, so a
+	// rejected malformed sample cannot steal ownership from the monitor whose
+	// cached value is still on screen.
+	for _, d := range resp.Devices {
+		if d.Kind != "gpu" {
 			continue
 		}
-		owners := m.perfGpuSources[idx]
-		if owners == nil {
-			owners = make(map[string]string)
-			m.perfGpuSources[idx] = owners
+		for _, metric := range api.GpuMetricNames {
+			for i := range resp.Series {
+				s := &resp.Series[i]
+				if s.Device != d.ID || s.Metric != metric {
+					continue
+				}
+				if s.HasSample() {
+					owners := m.perfGpuSources[d.Index]
+					if owners == nil {
+						owners = make(map[string]string)
+						m.perfGpuSources[d.Index] = owners
+					}
+					owners[metric] = s.Source
+				}
+				break
+			}
 		}
-		owners[s.Metric] = s.Source
 	}
 	if len(waiting) == 0 {
 		return
@@ -959,7 +967,7 @@ func (m *Model) applyGpuPause(resp *api.PerformanceResponse) {
 	for idx, gs := range m.gpuStats {
 		owners := m.perfGpuSources[idx]
 		active := false
-		for _, metric := range gpuMetricNames {
+		for _, metric := range api.GpuMetricNames {
 			src, owned := owners[metric]
 			if owned && !waiting[src] {
 				active = true
@@ -992,29 +1000,6 @@ func (m *Model) applyGpuPause(resp *api.PerformanceResponse) {
 			delete(m.perfGpuSources, idx)
 		}
 	}
-}
-
-// gpuMetricNames lists the GpuStat fields that series metrics populate. It is
-// the unit of idle-pause ownership and of the renderers' availability checks.
-var gpuMetricNames = []string{
-	"gpu.util",
-	"gpu.temp",
-	"gpu.mem.temp",
-	"gpu.fan",
-	"gpu.power",
-	"gpu.mem.used",
-	"gpu.mem.total",
-}
-
-// isGpuMetric reports whether a series metric maps to a GpuStat field that
-// MergeGpuStats maintains. Ownership of other gpu.* metrics (e.g. the power
-// limit) is irrelevant here because no cached field depends on it.
-func isGpuMetric(metric string) bool {
-	switch metric {
-	case "gpu.util", "gpu.temp", "gpu.mem.temp", "gpu.fan", "gpu.power", "gpu.mem.used", "gpu.mem.total":
-		return true
-	}
-	return false
 }
 
 // clearGpuMetric zeroes the GpuStat field owned by a paused monitor and marks

@@ -158,6 +158,42 @@ func TestMergeGpuStatsPartialSampleKeepsCachedFields(t *testing.T) {
 	}
 }
 
+// TestMergeGpuStatsKeepsLegacyPresenceUntilSampled covers a live upgrade: a
+// legacy snapshot row has every field populated (Present nil). A sampleless
+// series reply must leave it that way, and a partial reply must not hide the
+// legacy fields it did not sample.
+func TestMergeGpuStatsKeepsLegacyPresenceUntilSampled(t *testing.T) {
+	const gpuID = "pci:0000:01:00.0"
+	cache := map[int]*GpuStat{
+		0: {ID: 0, Name: "legacy", TempC: 65, GpuUtilPct: 10},
+	}
+
+	// The device is listed, but only an unmapped metric is sampled.
+	sampleless := PerformanceResponse{
+		Devices: []PerfDevice{{ID: gpuID, Kind: "gpu", Index: 0, Name: "legacy"}},
+		Series:  []PerfSeries{{Device: gpuID, Metric: "gpu.power.limit", T: []int64{1000}, V: []float64{350}}},
+	}
+	sampleless.MergeGpuStats(cache)
+	if gs := cache[0]; gs.Present != nil || gs.TempC != 65 {
+		t.Errorf("sampleless reply changed legacy presence/value: %+v", gs)
+	}
+
+	// A partial reply samples util only; the legacy temperature is still
+	// populated and must remain present.
+	partial := PerformanceResponse{
+		Devices: []PerfDevice{{ID: gpuID, Kind: "gpu", Index: 0, Name: "legacy"}},
+		Series:  []PerfSeries{{Device: gpuID, Metric: "gpu.util", T: []int64{2000}, V: []float64{42}}},
+	}
+	partial.MergeGpuStats(cache)
+	gs := cache[0]
+	if !gs.Present["gpu.util"] || !gs.Present["gpu.temp"] {
+		t.Errorf("partial reply lost legacy presence: %+v", gs.Present)
+	}
+	if gs.TempC != 65 || gs.GpuUtilPct != 42 {
+		t.Errorf("partial reply values = temp %d util %v, want 65/42", gs.TempC, gs.GpuUtilPct)
+	}
+}
+
 // gpu.mem.temp is a distinct VRAM temperature metric the renderers use for
 // the second temperature field; it must populate VramTempC and presence.
 func TestMergeGpuStatsVramTemp(t *testing.T) {
