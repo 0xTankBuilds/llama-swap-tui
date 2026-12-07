@@ -16,6 +16,8 @@ llama-swap-tui
 # IDE / Agent metadata
 .omc/
 .claude/
+.pi/
+.ignore
 
 # Project docs with personal context
 HANDOVER.md
