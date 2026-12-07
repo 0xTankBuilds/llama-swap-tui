@@ -140,10 +140,39 @@ func TestPerformanceStaleEntryDoesNotRewindCursor(t *testing.T) {
 }
 
 // TestFetchPerformanceLive polls the local llama-swap instance and verifies
-// that the live GPU/system stats get seeded and render.
+// that the live GPU/system stats get seeded and render. A live server with no
+// model loaded pauses its GPU monitors, so the GPU sections legitimately have
+// no readings then: assert the paused notice and skip the GPU-only checks
+// rather than failing a developer's idle backend.
 func TestFetchPerformanceLive(t *testing.T) {
 	client := api.NewClient("http://localhost:8080", http.Header{})
 	m := NewModel(client, "test")
+
+	assertLivePerf := func(step string) {
+		if m.sysStat == nil {
+			t.Fatalf("%s: sysStat not seeded", step)
+		}
+		if len(m.gpuStats) == 0 {
+			if !m.perfGpuPaused {
+				t.Fatalf("%s: gpuStats not seeded and no idle pause reported", step)
+			}
+			m.winW, m.winH = 100, 30
+			m.recalcVP(1)
+			if view := m.renderHardwareBody(); !strings.Contains(view, "paused until a model is loaded") {
+				t.Errorf("%s: idle-paused hardware view does not explain the missing GPU stats", step)
+			}
+			t.Skipf("%s: live llama-swap has GPU monitors idle-paused; load a model to exercise GPU stats", step)
+		}
+		m.winW, m.winH = 100, 30
+		m.recalcVP(1)
+		view := m.renderHardwareBody()
+		for _, want := range []string{"GPU 0", "GPU Util", "VRAM", "Live GPU Performance"} {
+			if !strings.Contains(view, want) {
+				t.Errorf("%s: hardware view missing %q", step, want)
+			}
+		}
+	}
+
 	// Run the Cmd; fetched data arrives as a message.
 	msg := m.fetchPerformance()()
 	if msg != nil {
@@ -153,22 +182,7 @@ func TestFetchPerformanceLive(t *testing.T) {
 	}
 	next, _ := m.Update(msg)
 	m = next.(*Model)
-
-	if m.sysStat == nil {
-		t.Fatal("sysStat not seeded")
-	}
-	if len(m.gpuStats) == 0 {
-		t.Fatal("gpuStats not seeded")
-	}
-
-	m.winW, m.winH = 100, 30
-	m.recalcVP(1)
-	view := m.renderHardwareBody()
-	for _, want := range []string{"GPU 0", "GPU Util", "VRAM", "Live GPU Performance"} {
-		if !strings.Contains(view, want) {
-			t.Errorf("hardware view missing %q", want)
-		}
-	}
+	assertLivePerf("first poll")
 
 	// A second poll with the cursor set should succeed and keep stats fresh.
 	msg = m.fetchPerformance()()
@@ -179,13 +193,7 @@ func TestFetchPerformanceLive(t *testing.T) {
 	}
 	next, _ = m.Update(msg)
 	m = next.(*Model)
-
-	if m.sysStat == nil {
-		t.Fatal("sysStat not seeded after second poll")
-	}
-	if len(m.gpuStats) == 0 {
-		t.Fatal("gpuStats not seeded after second poll")
-	}
+	assertLivePerf("second poll")
 }
 
 // seriesPayload is a minimal v279+ /api/performance response: devices +
@@ -328,10 +336,11 @@ func TestPerformanceIdlePauseDropsFrozenGpuStats(t *testing.T) {
 	}
 }
 
-// TestPerformanceIdlePauseKeepsOtherGpuMonitor guards the source match: a
-// paused monitor must not wipe readings from a GPU monitor that is still
-// running (disableIdlePause, or a different monitor per device).
-func TestPerformanceIdlePauseKeepsOtherGpuMonitor(t *testing.T) {
+// TestPerformanceIdlePauseEmptyHistory covers a server that restarted while
+// idle: its ring buffer has no devices or series at all, so only now and
+// waitingForModel identify the series generation. The cached pre-restart GPU
+// reading must still be dropped, and the cursor must not move.
+func TestPerformanceIdlePauseEmptyHistory(t *testing.T) {
 	m := NewModel(api.NewClient("http://unused", http.Header{}), "test")
 	var seeded api.PerformanceResponse
 	if err := json.Unmarshal([]byte(seriesPayload), &seeded); err != nil {
@@ -339,14 +348,59 @@ func TestPerformanceIdlePauseKeepsOtherGpuMonitor(t *testing.T) {
 	}
 	m.applyPerformance(seeded)
 
-	// rocm-smi waits for a model, but the cached GPU came from nvidia-smi.
 	m.applyPerformance(api.PerformanceResponse{
 		Now:             seeded.Now + 60_000,
-		Devices:         []api.PerfDevice{{ID: "system", Kind: "system", Index: 0, Name: "system"}},
+		WaitingForModel: []string{"nvidia-smi"},
+	})
+
+	if !m.perfSeriesMode {
+		t.Error("empty-history series response did not keep the series generation")
+	}
+	if len(m.gpuStats) != 0 {
+		t.Fatalf("stale GPU reading survived an empty-history restart: %+v", m.gpuStats)
+	}
+	if m.perfCursor == nil || m.perfCursor.UnixMilli() != 1796461509764 {
+		t.Errorf("empty-history response moved the cursor to %v", m.perfCursor)
+	}
+}
+
+// TestPerformanceIdlePauseDropsOnlyPausedGpu guards the source match: only
+// the GPU whose own monitor waits for a model may be dropped, while a fresh
+// reading from another running monitor is merged normally.
+func TestPerformanceIdlePauseDropsOnlyPausedGpu(t *testing.T) {
+	m := NewModel(api.NewClient("http://unused", http.Header{}), "test")
+	m.applyPerformance(api.PerformanceResponse{
+		Now: 1796461509764,
+		Devices: []api.PerfDevice{
+			{ID: "pci:0000:01:00.0", Kind: "gpu", Index: 0, Name: "NVIDIA"},
+			{ID: "pci:0000:02:00.0", Kind: "gpu", Index: 1, Name: "AMD"},
+		},
+		Series: []api.PerfSeries{
+			{Device: "pci:0000:01:00.0", Metric: "gpu.util", Source: "nvidia-smi", T: []int64{1796461509764}, V: []float64{89}},
+			{Device: "pci:0000:02:00.0", Metric: "gpu.util", Source: "rocm-smi", T: []int64{1796461509764}, V: []float64{55}},
+		},
+	})
+	if len(m.gpuStats) != 2 {
+		t.Fatalf("gpuStats not seeded: %+v", m.gpuStats)
+	}
+
+	// rocm-smi waits for a model; nvidia-smi keeps reporting GPU 0.
+	m.applyPerformance(api.PerformanceResponse{
+		Now: 1796461569764,
+		Devices: []api.PerfDevice{
+			{ID: "pci:0000:01:00.0", Kind: "gpu", Index: 0, Name: "NVIDIA"},
+		},
+		Series: []api.PerfSeries{
+			{Device: "pci:0000:01:00.0", Metric: "gpu.util", Source: "nvidia-smi", T: []int64{1796461569764}, V: []float64{42}},
+		},
 		WaitingForModel: []string{"rocm-smi"},
 	})
-	if m.gpuStats[0] == nil || m.gpuStats[0].GpuUtilPct != 89 {
-		t.Errorf("running GPU monitor's reading was dropped: %+v", m.gpuStats[0])
+
+	if gs := m.gpuStats[0]; gs == nil || gs.GpuUtilPct != 42 {
+		t.Errorf("running nvidia-smi reading was not merged: %+v", gs)
+	}
+	if gs := m.gpuStats[1]; gs != nil {
+		t.Errorf("rocm-smi reading survived its idle pause: %+v", gs)
 	}
 }
 
