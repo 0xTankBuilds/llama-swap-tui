@@ -264,15 +264,10 @@ func pageUpKey() tea.KeyMsg   { return tea.KeyMsg(tea.Key{Type: tea.KeyPgUp}) }
 func homeKey() tea.KeyMsg     { return tea.KeyMsg(tea.Key{Type: tea.KeyHome}) }
 func endKey() tea.KeyMsg      { return tea.KeyMsg(tea.Key{Type: tea.KeyEnd}) }
 
-// renderActivityFrame renders the Activity tab the way View does: set the
-// viewport content, then apply any pending scroll to the capture panel.
-func renderActivityFrame(m *Model) {
-	m.vp.SetContent(m.renderActivityView())
-	m.scrollToDetailTop()
-}
-
 // newTallDetailTestModel builds an Activity tab whose table is taller than
-// the viewport, so the capture panel starts below the fold when opened.
+// the viewport, so the capture panel starts below the fold when opened. It
+// has a live connection, a loaded model, stats and in-flight rows so every
+// section renderActivityBody puts above the table is present.
 func newTallDetailTestModel(t *testing.T, client *api.Client) *Model {
 	t.Helper()
 	m := newDetailTestModel(client)
@@ -287,23 +282,44 @@ func newTallDetailTestModel(t *testing.T, client *api.Client) *Model {
 	rows[0].CaptureID = detailTestCaptureID
 	m.activityPage.Data = rows
 	m.activityPage.Total = len(rows)
-	m.vp.Width = 100
-	m.vp.Height = 8
+	m.conn = connConnected
+	m.models = []api.Model{{ID: "smoke-gemma", State: api.ModelReady}}
+	m.activityStats = &api.ActivityStats{TotalRequests: len(rows)}
+	m.inflight = []api.InflightRequestEntry{{ID: "req-1", Model: "smoke-gemma", Method: "POST", ReqPath: "/v1/chat/completions"}}
+	// Render through the real View so the tests cannot drift from the
+	// production content/scroll ordering.
+	m.winW, m.winH = 120, 32
 	return m
+}
+
+// openLongDetail opens the detail and substitutes a capture long enough to
+// overflow the viewport. The shared server fixture stays short because other
+// tests assert on its exact parsed prompt.
+func openLongDetail(t *testing.T, m *Model) {
+	t.Helper()
+	openDetail(t, m)
+	m.detail.prompts = captureDetail{
+		input:  "user: smoke test prompt\n" + strings.Repeat("filler input line\n", 100),
+		output: "smoke test reply",
+	}
+	m.detail.loading = false
 }
 
 func TestActivityDetailOpensAtPanelTop(t *testing.T) {
 	_, client := detailTestServer(t)
 	m := newTallDetailTestModel(t, client)
-	openDetail(t, m)
+	openLongDetail(t, m)
 
-	// Before the jump the panel starts far below the visible rows.
+	// Render once with the pending jump cleared: the panel must then sit
+	// below the fold, or this test would pass on a plain top scroll.
+	m.detailScrollToTop = false
 	m.vp.SetContent(m.renderActivityView())
 	if m.activityDetailTop <= m.vp.Height {
 		t.Fatalf("activityDetailTop = %d, want the panel below the first screen", m.activityDetailTop)
 	}
-
-	renderActivityFrame(m)
+	// Restore the pending jump and render the real frame.
+	m.detailScrollToTop = true
+	m.View()
 	if m.vp.YOffset != m.activityDetailTop {
 		t.Fatalf("detail open: YOffset = %d, want panel top %d", m.vp.YOffset, m.activityDetailTop)
 	}
@@ -315,8 +331,8 @@ func TestActivityDetailOpensAtPanelTop(t *testing.T) {
 func TestActivityDetailScrollKeys(t *testing.T) {
 	_, client := detailTestServer(t)
 	m := newTallDetailTestModel(t, client)
-	openDetail(t, m)
-	renderActivityFrame(m)
+	openLongDetail(t, m)
+	m.View()
 
 	base := m.vp.YOffset
 	if base != m.activityDetailTop {
@@ -358,18 +374,27 @@ func TestActivityDetailScrollKeys(t *testing.T) {
 func TestActivityDetailCloseReturnsToTable(t *testing.T) {
 	_, client := detailTestServer(t)
 	m := newTallDetailTestModel(t, client)
-	openDetail(t, m)
-	renderActivityFrame(m)
+	openLongDetail(t, m)
+	m.View()
 	m.pressKey(t, endKey())
 
 	m.pressKey(t, escKey())
 	if m.detail != nil {
 		t.Fatal("esc: detail still open")
 	}
+	frame := m.View()
 	rowLine := m.activityTableStartLine() + m.activitySelected
 	if rowLine < m.vp.YOffset || rowLine >= m.vp.YOffset+m.vp.Height {
 		t.Errorf("after esc: selected row %d not visible (YOffset %d, height %d)",
 			rowLine, m.vp.YOffset, m.vp.Height)
+	}
+	// The sections above the table must be readable again: without the
+	// scroll-back the viewport stays scrolled into the (now gone) panel
+	// and the Activity tab shows a blank, clipped body.
+	for _, want := range []string{"Loaded Models:", "In-flight Requests:", "Requests:"} {
+		if !strings.Contains(frame, want) {
+			t.Errorf("after esc: %q missing from the frame", want)
+		}
 	}
 }
 func escKey() tea.KeyMsg { return tea.KeyMsg(tea.Key{Type: tea.KeyEsc}) }
@@ -419,6 +444,31 @@ func TestActivityDetailToggleEnter(t *testing.T) {
 	}
 	if strings.Contains(m.renderActivityView(), "smoke test prompt") {
 		t.Error("detail text still rendered after closing")
+	}
+}
+
+func TestActivityDetailCacheInvalidatedOnLoad(t *testing.T) {
+	_, client := detailTestServer(t)
+	m := newDetailTestModel(client)
+
+	cmd := m.pressKey(t, enterKey())
+	if cmd == nil {
+		t.Fatal("Enter: want a capture fetch Cmd")
+	}
+	// Render the loading panel so it is cached, then let the capture
+	// arrive: the cached panel must be dropped, not served stale.
+	if loading := m.renderActivityView(); !strings.Contains(loading, "Loading capture") {
+		t.Fatalf("loading panel missing:\n%s", loading)
+	}
+	next, _ := m.Update(cmd())
+	*m = *next.(*Model)
+
+	view := m.renderActivityView()
+	if !strings.Contains(view, "smoke test prompt") {
+		t.Errorf("stale cached panel: loaded prompt missing:\n%s", view)
+	}
+	if strings.Contains(view, "Loading capture") {
+		t.Error("stale cached panel: still shows the loading note")
 	}
 }
 
@@ -473,7 +523,7 @@ func TestActivityDetailPruned404(t *testing.T) {
 	}
 }
 
-func TestActivityDetailClosesOnSelectionMove(t *testing.T) {
+func TestActivityDetailEscThenSelectionMoves(t *testing.T) {
 	_, client := detailTestServer(t)
 	m := newDetailTestModel(client)
 	openDetail(t, m)

@@ -230,6 +230,11 @@ type Model struct {
 	// panel renders below the table, often past the bottom of the
 	// viewport, so opening it must move the reader there.
 	detailScrollToTop bool
+	// activityScrollToSelection asks View to return to the table once
+	// the panel's content is gone: reading leaves the shared viewport
+	// scrolled far past it, and the Activity tab has no scroll-up key
+	// of its own.
+	activityScrollToSelection bool
 	// captureGen counts capture fetches started, so each open of a row
 	// gets a distinct generation (see activityDetail.generation).
 	captureGen int
@@ -440,6 +445,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.detail.loading = false
+		m.detail.invalidateRender()
 		if msg.err != nil {
 			var httpErr *api.HTTPError
 			if errors.As(msg.err, &httpErr) && httpErr.StatusCode == http.StatusNotFound {
@@ -588,7 +594,7 @@ func (m *Model) View() string {
 		b.WriteString(m.renderModelsView())
 	case tabActivity:
 		m.vp.SetContent(m.renderActivityView())
-		m.scrollToDetailTop()
+		m.applyActivityScroll()
 		b.WriteString(m.vp.View())
 	case tabHardware:
 		m.vp.SetContent(m.renderHardwareBody())
@@ -1112,7 +1118,7 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	// scrolling keys move the panel, not the row selection or the
 	// activity pager (which would otherwise change page under the reader).
 	// Esc (below) closes it and returns to the table.
-	if m.tab == tabActivity && m.detail != nil {
+	if m.tab == tabActivity && m.detail != nil && m.errMsg == "" {
 		switch msg.String() {
 		case "j", "down", "ctrl+j":
 			m.scrollActivityDetail(1)
@@ -1456,7 +1462,7 @@ func (m *Model) renderHelpOverlay() string {
 				"  q / Ctrl+C       Quit\n" +
 				"  ?                Toggle help\n" +
 				"  r                Refresh current tab\n" +
-				"  1-5              Switch tabs\n" +
+				"  1-6              Switch tabs\n" +
 				"  tab / shift+tab  Next / prev tab\n\n" +
 				"  Activity (2):  j/k select row  enter=details  ←/→ h-scroll\n" +
 				"                  details: j/k or ctrl+j/k scroll  home/end\n" +
@@ -1466,7 +1472,7 @@ func (m *Model) renderHelpOverlay() string {
 				"  Hardware (4):  j/k scroll  pgup/pgdown pages  r refresh\n" +
 				"  Logs (5):      f cycle filter  end=scroll to bottom\n" +
 				"  Profiles (6):  j/k navigate  enter=switch\n" +
-				"  Status (1):    j/k scroll  r refresh",
+				"  Status (1):    r refresh (mouse wheel scrolls)",
 		)
 	return lipgloss.NewStyle().
 		Width(80).
