@@ -448,6 +448,33 @@ func TestActivityDetailToggleEnter(t *testing.T) {
 	}
 }
 
+func TestActivityDetailJumpSurvivesErrorState(t *testing.T) {
+	_, client := detailTestServer(t)
+	m := newTallDetailTestModel(t, client)
+	openLongDetail(t, m)
+	m.View()
+	if m.vp.YOffset != m.activityDetailTop {
+		t.Fatalf("YOffset = %d, want panel top %d", m.vp.YOffset, m.activityDetailTop)
+	}
+
+	// The stream drops while a capture is in flight: the reply requests
+	// the jump, but the tab renders only the error line. The request must
+	// stay pending instead of being spent on that frame.
+	m.errMsg = "sse boom"
+	m.detailScrollToTop = true
+	m.View()
+	if !m.detailScrollToTop {
+		t.Error("open jump consumed while the error line was showing")
+	}
+
+	// Recovery: the jump lands on the panel that is rendered again.
+	m.errMsg = ""
+	m.View()
+	if m.vp.YOffset != m.activityDetailTop {
+		t.Errorf("after recovery: YOffset = %d, want panel top %d", m.vp.YOffset, m.activityDetailTop)
+	}
+}
+
 func TestActivityDetailBlockedWhileErrorShown(t *testing.T) {
 	_, client := detailTestServer(t)
 	m := newDetailTestModel(client)

@@ -392,6 +392,14 @@ func (m *Model) closeActivityDetail() {
 // change. It runs after the viewport content has been set, because setting
 // content clamps an offset that points past it.
 func (m *Model) applyActivityScroll() {
+	// While an SSE error replaces the tab content there is no panel to
+	// scroll to and no table to return to: keep the request pending so
+	// it applies to the real content once the stream recovers. A reply
+	// that arrives during the outage must not spend the jump on the
+	// error line.
+	if m.errMsg != "" {
+		return
+	}
 	switch {
 	case m.detailScrollToTop && m.detail != nil:
 		m.detailScrollToTop = false
