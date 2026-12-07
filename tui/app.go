@@ -119,6 +119,7 @@ func (e FetchErrMsg) Error() string { return e.err.Error() }
 // so the next full poll re-detects; like FetchErrMsg it never touches conn.
 type PerfCursorRejectedMsg struct {
 	gen uint64 // perfGen at request time; stale rejections are discarded
+	seq uint64 // fetch sequence at request time; replies older than the applied one are discarded
 }
 
 // ShutdownMsg triggers graceful shutdown.
@@ -159,6 +160,7 @@ type HardwareFetchedMsg struct {
 type PerfFetchedMsg struct {
 	resp api.PerformanceResponse
 	gen  uint64 // perfGen at request time; stale replies are discarded
+	seq  uint64 // fetch sequence at request time; replies older than the applied one are discarded
 }
 
 type ModelsFetchedMsg struct {
@@ -253,9 +255,18 @@ type Model struct {
 	gpuStats   map[int]*api.GpuStat // latest per-GPU stats, keyed by GPU ID
 	perfCursor *time.Time           // last-seen perf timestamp (?after= cursor: unix millis on v279+ series servers, RFC3339Nano on legacy)
 
+	// perfGpuSources maps a GPU index to the monitor that last reported each
+	// metric (gpu.util, gpu.temp, ...), so pausing one monitor clears only
+	// its fields while a running monitor's fields for the same GPU survive.
+	// perfGpuPaused is true while any GPU monitor is paused.
+	perfGpuSources map[int]map[string]string
+	perfGpuPaused  bool
+
 	perfSeriesMode bool   // server answers /api/performance in the v279+ series shape
 	perfDisabled   bool   // server reports performance monitoring is disabled
 	perfGen        uint64 // bumped whenever the perf baseline resets (disabled reply, cursor rejection); replies from older generations are stale (polls overlap: 1s tick, 10s timeout, no in-flight guard) and must not resurrect cleared state
+	perfFetchSeq   uint64 // increments for every /api/performance request issued
+	perfAppliedSeq uint64 // newest fetch sequence applied; a late older reply must not undo a newer one
 
 	// Log source filter
 	logFilter logSourceFilter
@@ -409,6 +420,12 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.gen != m.perfGen {
 			return m, nil
 		}
+		// Polls overlap: an older request's rejection must not reset a
+		// baseline that a newer reply already refreshed.
+		if msg.seq <= m.perfAppliedSeq {
+			return m, nil
+		}
+		m.perfAppliedSeq = msg.seq
 		// Server changed generation mid-session: reset to the unknown
 		// state and refetch immediately without a cursor — the response
 		// shape re-detects legacy vs v279+ series in applyPerformance.
@@ -472,6 +489,13 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.gen != m.perfGen {
 			return m, nil
 		}
+		// A request issued before a newer one can complete after it. Applying
+		// that late reply would undo the newer state (e.g. a pre-model-load
+		// paused reply evicting GPU readings a post-load reply just merged).
+		if msg.seq <= m.perfAppliedSeq {
+			return m, nil
+		}
+		m.perfAppliedSeq = msg.seq
 		m.applyPerformance(msg.resp)
 		return m, nil
 
@@ -770,6 +794,8 @@ func (m *Model) fetchPerformance() tea.Cmd {
 		}
 	}
 	gen := m.perfGen
+	m.perfFetchSeq++
+	seq := m.perfFetchSeq
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
@@ -782,11 +808,11 @@ func (m *Model) fetchPerformance() tea.Cmd {
 			// rides the discarded FetchErrMsg path.
 			var he *api.HTTPError
 			if cursor != "" && errors.As(err, &he) && he.StatusCode == http.StatusBadRequest {
-				return PerfCursorRejectedMsg{gen: gen}
+				return PerfCursorRejectedMsg{gen: gen, seq: seq}
 			}
 			return FetchErrMsg{err: fmt.Errorf("fetch performance: %w", err)}
 		}
-		return PerfFetchedMsg{resp: *resp, gen: gen}
+		return PerfFetchedMsg{resp: *resp, gen: gen, seq: seq}
 	}
 }
 
@@ -812,6 +838,8 @@ func (m *Model) applyPerformance(resp api.PerformanceResponse) {
 		// cannot touch the model.
 		m.sysStat = nil
 		m.gpuStats = nil
+		m.perfGpuSources = nil
+		m.perfGpuPaused = false
 		m.perfCursor = nil
 		m.perfGen++
 		return
@@ -823,6 +851,7 @@ func (m *Model) applyPerformance(resp api.PerformanceResponse) {
 			m.gpuStats = make(map[int]*api.GpuStat)
 		}
 		resp.MergeGpuStats(m.gpuStats)
+		m.applyGpuPause(&resp)
 		if m.perfCursor == nil {
 			m.perfCursor = &time.Time{}
 		}
@@ -836,6 +865,7 @@ func (m *Model) applyPerformance(resp api.PerformanceResponse) {
 		}
 		return
 	}
+	m.applyGpuPause(&resp)
 	var lastSys, lastGpu time.Time
 	// (Disabled replies returned above: their bodies can never reseed,
 	// legacy or series.)
@@ -869,6 +899,132 @@ func (m *Model) applyPerformance(resp api.PerformanceResponse) {
 		}
 	}
 	m.perfCursor = &next
+}
+
+// applyGpuPause drops the metrics whose monitor llama-swap paused while no
+// model is loaded (the default unless performance.disableIdlePause is set).
+// A paused monitor appends no samples, so an incremental ?after= poll carries
+// no series for it and MergeGpuStats deliberately keeps the last value for
+// every field without a fresh sample. Without this, a llama-swap restart with
+// no model loaded left the tabs showing the pre-restart usage as current until
+// a model load resumed the monitor.
+//
+// Ownership is tracked per metric, not per device: llama-swap can merge
+// several monitors into one GPU (e.g. nvidia-smi paused while lactd keeps
+// reporting the same card), so pausing one monitor must clear only its own
+// fields and leave the running monitor's readings intact. WaitingForModel is
+// the server's explicit list of paused monitors; a metric's source is the
+// monitor named on its series.
+func (m *Model) applyGpuPause(resp *api.PerformanceResponse) {
+	m.perfGpuPaused = false
+	if m.perfGpuSources == nil {
+		m.perfGpuSources = make(map[int]map[string]string)
+	}
+	waiting := make(map[string]bool, len(resp.WaitingForModel))
+	for _, name := range resp.WaitingForModel {
+		waiting[name] = true
+	}
+	// sysmon reads no GPUs; any other paused monitor can own GPU series.
+	for name := range waiting {
+		if name != "sysmon" {
+			m.perfGpuPaused = true
+			break
+		}
+	}
+
+	// Record ownership for every metric this reply carries, including paused
+	// monitors: their tail samples still identify the fields that must go.
+	// Match the first series per (device, metric), exactly like MergeGpuStats'
+	// latest(), and only when its arrays pair a timestamp with a value, so a
+	// rejected malformed sample cannot steal ownership from the monitor whose
+	// cached value is still on screen.
+	for _, d := range resp.Devices {
+		if d.Kind != "gpu" {
+			continue
+		}
+		for _, metric := range api.GpuMetricNames {
+			for i := range resp.Series {
+				s := &resp.Series[i]
+				if s.Device != d.ID || s.Metric != metric {
+					continue
+				}
+				if s.HasSample() {
+					owners := m.perfGpuSources[d.Index]
+					if owners == nil {
+						owners = make(map[string]string)
+						m.perfGpuSources[d.Index] = owners
+					}
+					owners[metric] = s.Source
+				}
+				break
+			}
+		}
+	}
+	if len(waiting) == 0 {
+		return
+	}
+
+	for idx, gs := range m.gpuStats {
+		owners := m.perfGpuSources[idx]
+		active := false
+		for _, metric := range api.GpuMetricNames {
+			src, owned := owners[metric]
+			if owned && !waiting[src] {
+				active = true
+				continue
+			}
+			// A metric owned by a paused monitor, or one with no owner
+			// while any GPU monitor is paused, cannot be shown as current.
+			// Clear it individually: the other fields may still belong to
+			// a running monitor on the same GPU.
+			if owned || m.perfGpuPaused {
+				clearGpuMetric(gs, metric)
+				delete(owners, metric)
+			}
+		}
+		if !active {
+			delete(m.gpuStats, idx)
+			delete(m.perfGpuSources, idx)
+			continue
+		}
+		// Memory remained from a running monitor (or was cleared by a paused
+		// one): refresh the derived percentage from what is still known.
+		gs.MemUtilPct = 0
+		if gs.MemTotalMB > 0 {
+			gs.MemUtilPct = float64(gs.MemUsedMB) / float64(gs.MemTotalMB) * 100
+		}
+	}
+	// Drop ownership for GPUs no longer cached.
+	for idx := range m.perfGpuSources {
+		if m.gpuStats[idx] == nil {
+			delete(m.perfGpuSources, idx)
+		}
+	}
+}
+
+// clearGpuMetric zeroes the GpuStat field owned by a paused monitor and marks
+// it absent, so the views render it as unavailable rather than a real zero.
+func clearGpuMetric(gs *api.GpuStat, metric string) {
+	if gs.Present == nil {
+		gs.Present = make(map[string]bool)
+	}
+	gs.Present[metric] = false
+	switch metric {
+	case "gpu.util":
+		gs.GpuUtilPct = 0
+	case "gpu.temp":
+		gs.TempC = 0
+	case "gpu.mem.temp":
+		gs.VramTempC = 0
+	case "gpu.fan":
+		gs.FanSpeedPct = 0
+	case "gpu.power":
+		gs.PowerDrawW = 0
+	case "gpu.mem.used":
+		gs.MemUsedMB = 0
+	case "gpu.mem.total":
+		gs.MemTotalMB = 0
+	}
 }
 
 // parsePerfTime turns a server timestamp into an instant, tolerating absent or

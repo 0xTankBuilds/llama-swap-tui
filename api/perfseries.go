@@ -9,10 +9,25 @@ import (
 // denominators the snapshot types (and the UI) use.
 const bytesPerMB = 1024 * 1024
 
-// IsSeriesFormat reports whether the response uses the v279+ time-series
-// shape instead of the legacy sys_stats/gpu_stats snapshot lists.
+// GpuMetricNames lists the series metrics that MergeGpuStats maps into
+// GpuStat fields. Ownership and presence are tracked per metric.
+var GpuMetricNames = []string{
+	"gpu.util",
+	"gpu.temp",
+	"gpu.mem.temp",
+	"gpu.fan",
+	"gpu.power",
+	"gpu.mem.used",
+	"gpu.mem.total",
+}
+
+// IsSeriesFormat reports whether the response uses the time-series shape
+// instead of the legacy sys_stats/gpu_stats snapshot lists. Now and
+// WaitingForModel are series-only fields, so they still identify the server
+// generation when the history is empty — e.g. the first poll after llama-swap
+// restarted with no model loaded.
 func (r *PerformanceResponse) IsSeriesFormat() bool {
-	return len(r.Devices) > 0 || len(r.Series) > 0
+	return len(r.Devices) > 0 || len(r.Series) > 0 || r.Now > 0 || r.WaitingForModel != nil
 }
 
 // IsDisabled reports whether the server explicitly says performance
@@ -38,6 +53,13 @@ func (r *PerformanceResponse) LatestMillis() int64 {
 	return maxT
 }
 
+// HasSample reports whether the series has a paired timestamp and value. A
+// length mismatch is a malformed response; the merge rejects it rather than
+// panicking.
+func (s *PerfSeries) HasSample() bool {
+	return len(s.T) > 0 && len(s.T) == len(s.V)
+}
+
 // latest returns the newest value and its timestamp for one device/metric
 // pair. Series arrays are chronological, so the last element is newest; a
 // length mismatch (malformed response) yields ok=false rather than a panic.
@@ -47,10 +69,10 @@ func (r *PerformanceResponse) latest(device, metric string) (float64, int64, boo
 		if s.Device != device || s.Metric != metric {
 			continue
 		}
-		n := len(s.T)
-		if n == 0 || n != len(s.V) {
+		if !s.HasSample() {
 			return 0, 0, false
 		}
+		n := len(s.T)
 		return s.V[n-1], s.T[n-1], true
 	}
 	return 0, 0, false
@@ -80,6 +102,11 @@ func (r *PerformanceResponse) devicesByKind(kind string) []PerfDevice {
 func (r *PerformanceResponse) MergeGpuStats(cache map[int]*GpuStat) {
 	for _, d := range r.devicesByKind("gpu") {
 		gs := cache[d.Index]
+		// A nil presence map on an existing row came from the legacy snapshot
+		// path: every field was populated. Keep that meaning for metrics a
+		// series reply does not sample, and leave the map nil on a sampleless
+		// reply so a live upgrade does not hide valid legacy values.
+		legacy := gs != nil && gs.Present == nil
 		if gs == nil {
 			gs = &GpuStat{ID: d.Index}
 		}
@@ -88,7 +115,16 @@ func (r *PerformanceResponse) MergeGpuStats(cache map[int]*GpuStat) {
 		found := false
 		set := func(metric string, fn func(float64)) {
 			if v, t, ok := r.latest(d.ID, metric); ok {
+				if gs.Present == nil {
+					gs.Present = make(map[string]bool, len(GpuMetricNames))
+					if legacy {
+						for _, name := range GpuMetricNames {
+							gs.Present[name] = true
+						}
+					}
+				}
 				fn(v)
+				gs.Present[metric] = true
 				found = true
 				if t > lastT {
 					lastT = t
@@ -97,6 +133,7 @@ func (r *PerformanceResponse) MergeGpuStats(cache map[int]*GpuStat) {
 		}
 		set("gpu.util", func(v float64) { gs.GpuUtilPct = v })
 		set("gpu.temp", func(v float64) { gs.TempC = int(v) })
+		set("gpu.mem.temp", func(v float64) { gs.VramTempC = int(v) })
 		set("gpu.fan", func(v float64) { gs.FanSpeedPct = v })
 		set("gpu.power", func(v float64) { gs.PowerDrawW = v })
 		set("gpu.mem.used", func(v float64) { gs.MemUsedMB = int(v / bytesPerMB) })

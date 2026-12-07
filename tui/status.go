@@ -251,8 +251,11 @@ func (m *Model) renderGPUCard() string {
 
 	if len(m.gpuStats) == 0 {
 		msg := "  Waiting for GPU performance data..."
-		if m.perfDisabled {
+		switch {
+		case m.perfDisabled:
 			msg = "  Performance monitoring disabled in llama-swap"
+		case m.perfGpuPaused:
+			msg = "  GPU monitoring paused until a model is loaded"
 		}
 		b.WriteString(lipgloss.NewStyle().
 			Foreground(lipgloss.Color(colorTextTertiary)).
@@ -285,17 +288,18 @@ func (m *Model) renderGPUCard() string {
 func (m *Model) renderGpuRow(gs *api.GpuStat, barW int) string {
 	var b strings.Builder
 
-	memPct := 0.0
-	if gs.MemTotalMB > 0 {
-		memPct = float64(gs.MemUsedMB) / float64(gs.MemTotalMB) * 100
-	}
-
 	// GPU name + temp
 	tempColor := colorTextPrimary
-	if gs.TempC > 85 {
-		tempColor = colorStatusError
-	} else if gs.TempC > 70 {
-		tempColor = colorStatusStarting
+	tempStr := "--"
+	if gpuMetricAvailable(gs, "gpu.temp") {
+		tempStr = fmt.Sprintf("%d°C", gs.TempC)
+		if gs.TempC > 85 {
+			tempColor = colorStatusError
+		} else if gs.TempC > 70 {
+			tempColor = colorStatusStarting
+		}
+	} else {
+		tempColor = colorTextTertiary
 	}
 
 	b.WriteString("  " +
@@ -303,32 +307,31 @@ func (m *Model) renderGpuRow(gs *api.GpuStat, barW int) string {
 		" " +
 		lipgloss.NewStyle().Foreground(lipgloss.Color(colorAccent)).Render(gs.Name) +
 		"   " +
-		lipgloss.NewStyle().Foreground(lipgloss.Color(tempColor)).Render(fmt.Sprintf("%d°C", gs.TempC)) + "\n")
+		lipgloss.NewStyle().Foreground(lipgloss.Color(tempColor)).Render(tempStr) + "\n")
 
 	// VRAM bar (color-coded)
-	memBars := barCount(memPct, barW)
-	memColor := colorStatusReady
-	if memPct > 90 {
-		memColor = colorStatusError
-	} else if memPct > 70 {
-		memColor = colorStatusStarting
-	}
-	b.WriteString(fmt.Sprintf("    VRAM: [%s%s] %d/%d MB (%.0f%%)\n",
-		lipgloss.NewStyle().Foreground(lipgloss.Color(memColor)).Render(strings.Repeat("█", memBars)),
-		strings.Repeat(" ", barW-memBars),
-		gs.MemUsedMB, gs.MemTotalMB, memPct))
-
-	// GPU util bar (color-coded)
-	gutilBars := barCount(gs.GpuUtilPct, barW)
-	gutilColor := colorStatusReady
-	if gs.GpuUtilPct > 80 {
-		gutilColor = colorStatusError
-	} else if gs.GpuUtilPct > 50 {
-		gutilColor = colorStatusStarting
+	if gpuMetricAvailable(gs, "gpu.mem.used") && gpuMetricAvailable(gs, "gpu.mem.total") {
+		memPct := 0.0
+		if gs.MemTotalMB > 0 {
+			memPct = float64(gs.MemUsedMB) / float64(gs.MemTotalMB) * 100
+		}
+		memBars := barCount(memPct, barW)
+		memColor := colorStatusReady
+		if memPct > 90 {
+			memColor = colorStatusError
+		} else if memPct > 70 {
+			memColor = colorStatusStarting
+		}
+		b.WriteString(fmt.Sprintf("    VRAM: [%s%s] %d/%d MB (%.0f%%)\n",
+			lipgloss.NewStyle().Foreground(lipgloss.Color(memColor)).Render(strings.Repeat("█", memBars)),
+			strings.Repeat(" ", barW-memBars),
+			gs.MemUsedMB, gs.MemTotalMB, memPct))
+	} else {
+		b.WriteString("    VRAM: --\n")
 	}
 
 	powerStr := ""
-	if gs.PowerDrawW > 0 {
+	if gpuMetricAvailable(gs, "gpu.power") {
 		if limit, ok := m.gpuPowerLimit(gs.ID); ok {
 			powerStr = fmt.Sprintf("%.0fW (%.0f%%)", gs.PowerDrawW, gs.PowerDrawW/float64(limit)*100)
 		} else {
@@ -336,11 +339,24 @@ func (m *Model) renderGpuRow(gs *api.GpuStat, barW int) string {
 		}
 	}
 
-	b.WriteString(fmt.Sprintf("    GPU:  [%s%s] %s  %s\n",
-		lipgloss.NewStyle().Foreground(lipgloss.Color(gutilColor)).Render(strings.Repeat("█", gutilBars)),
-		strings.Repeat(" ", barW-gutilBars),
-		fmt.Sprintf("%.0f%%", gs.GpuUtilPct),
-		lipgloss.NewStyle().Foreground(lipgloss.Color(colorTextSecondary)).Render(powerStr)))
+	// GPU util bar (color-coded)
+	if gpuMetricAvailable(gs, "gpu.util") {
+		gutilBars := barCount(gs.GpuUtilPct, barW)
+		gutilColor := colorStatusReady
+		if gs.GpuUtilPct > 80 {
+			gutilColor = colorStatusError
+		} else if gs.GpuUtilPct > 50 {
+			gutilColor = colorStatusStarting
+		}
+		b.WriteString(fmt.Sprintf("    GPU:  [%s%s] %s  %s\n",
+			lipgloss.NewStyle().Foreground(lipgloss.Color(gutilColor)).Render(strings.Repeat("█", gutilBars)),
+			strings.Repeat(" ", barW-gutilBars),
+			fmt.Sprintf("%.0f%%", gs.GpuUtilPct),
+			lipgloss.NewStyle().Foreground(lipgloss.Color(colorTextSecondary)).Render(powerStr)))
+	} else {
+		b.WriteString(fmt.Sprintf("    GPU:  --  %s\n",
+			lipgloss.NewStyle().Foreground(lipgloss.Color(colorTextSecondary)).Render(powerStr)))
+	}
 
 	return b.String()
 }

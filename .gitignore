@@ -16,6 +16,8 @@ llama-swap-tui
 # IDE / Agent metadata
 .omc/
 .claude/
+.pi/
+.ignore
 
 # Project docs with personal context
 HANDOVER.md
@@ -44,3 +46,6 @@ frontend/test-results/
 # OS
 .DS_Store
 Thumbs.db
+
+# graft's local graph cache — regenerable, not committed (run `graft build`).
+/graft/
