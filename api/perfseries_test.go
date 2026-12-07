@@ -111,6 +111,11 @@ func TestMergeGpuStats(t *testing.T) {
 	if ts, err := time.Parse(time.RFC3339Nano, g0.Timestamp); err != nil || !ts.Equal(time.UnixMilli(1796461509764).UTC()) {
 		t.Errorf("GPU0 timestamp = %q, want newest sample instant", g0.Timestamp)
 	}
+	for _, metric := range []string{"gpu.util", "gpu.temp", "gpu.fan", "gpu.power", "gpu.mem.used", "gpu.mem.total"} {
+		if !g0.Present[metric] {
+			t.Errorf("GPU0 %s not marked present", metric)
+		}
+	}
 
 	g1 := gpus[1]
 	if g1 == nil || g1.ID != 1 || g1.GpuUtilPct != 42.5 || g1.MemUsedMB != 10240 {
@@ -147,6 +152,22 @@ func TestMergeGpuStatsPartialSampleKeepsCachedFields(t *testing.T) {
 	}
 	if ts, err := time.Parse(time.RFC3339Nano, g0.Timestamp); err != nil || !ts.Equal(time.UnixMilli(1796461514764).UTC()) {
 		t.Errorf("GPU0 timestamp = %q, want advanced to the fresh sample", g0.Timestamp)
+	}
+	if !g0.Present["gpu.util"] || !g0.Present["gpu.temp"] {
+		t.Errorf("presence lost after partial poll: %+v", g0.Present)
+	}
+}
+
+// gpu.mem.temp is a distinct VRAM temperature metric the renderers use for
+// the second temperature field; it must populate VramTempC and presence.
+func TestMergeGpuStatsVramTemp(t *testing.T) {
+	resp := PerformanceResponse{
+		Devices: []PerfDevice{{ID: "pci:0000:01:00.0", Kind: "gpu", Index: 0, Name: "GPU"}},
+		Series:  []PerfSeries{{Device: "pci:0000:01:00.0", Metric: "gpu.mem.temp", T: []int64{1000}, V: []float64{72}}},
+	}
+	cache := mergeGpus(t, &resp)
+	if gs := cache[0]; gs == nil || gs.VramTempC != 72 || !gs.Present["gpu.mem.temp"] {
+		t.Errorf("VRAM temp = %+v, want 72 and present", gs)
 	}
 }
 

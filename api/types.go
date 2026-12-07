@@ -264,6 +264,12 @@ type GpuStat struct {
 	MemTotalMB  int     `json:"mem_total_mb"`
 	FanSpeedPct float64 `json:"fan_speed_pct"`
 	PowerDrawW  float64 `json:"power_draw_w"`
+	// Present marks the metric fields that have a sample (gpu.util, gpu.temp,
+	// gpu.mem.temp, gpu.fan, gpu.power, gpu.mem.used, gpu.mem.total). It is
+	// not serialized: a nil set comes from a legacy snapshot, where every
+	// field is populated. Series merges populate it so an idle-paused field
+	// can render as unavailable instead of a plausible zero.
+	Present map[string]bool `json:"-"`
 }
 
 // PerformanceResponse from GET /api/performance. Two server generations

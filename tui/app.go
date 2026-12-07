@@ -958,24 +958,21 @@ func (m *Model) applyGpuPause(resp *api.PerformanceResponse) {
 
 	for idx, gs := range m.gpuStats {
 		owners := m.perfGpuSources[idx]
-		if len(owners) == 0 {
-			// A cached reading with no recorded ownership (the TUI started
-			// while the server was already idle, or the reading predates
-			// ownership tracking) cannot be trusted while a GPU monitor is
-			// paused.
-			if m.perfGpuPaused {
-				delete(m.gpuStats, idx)
-				delete(m.perfGpuSources, idx)
-			}
-			continue
-		}
 		active := false
-		for metric, src := range owners {
-			if waiting[src] {
-				clearGpuMetric(gs, metric)
+		for _, metric := range gpuMetricNames {
+			src, owned := owners[metric]
+			if owned && !waiting[src] {
+				active = true
 				continue
 			}
-			active = true
+			// A metric owned by a paused monitor, or one with no owner
+			// while any GPU monitor is paused, cannot be shown as current.
+			// Clear it individually: the other fields may still belong to
+			// a running monitor on the same GPU.
+			if owned || m.perfGpuPaused {
+				clearGpuMetric(gs, metric)
+				delete(owners, metric)
+			}
 		}
 		if !active {
 			delete(m.gpuStats, idx)
@@ -997,24 +994,43 @@ func (m *Model) applyGpuPause(resp *api.PerformanceResponse) {
 	}
 }
 
+// gpuMetricNames lists the GpuStat fields that series metrics populate. It is
+// the unit of idle-pause ownership and of the renderers' availability checks.
+var gpuMetricNames = []string{
+	"gpu.util",
+	"gpu.temp",
+	"gpu.mem.temp",
+	"gpu.fan",
+	"gpu.power",
+	"gpu.mem.used",
+	"gpu.mem.total",
+}
+
 // isGpuMetric reports whether a series metric maps to a GpuStat field that
 // MergeGpuStats maintains. Ownership of other gpu.* metrics (e.g. the power
 // limit) is irrelevant here because no cached field depends on it.
 func isGpuMetric(metric string) bool {
 	switch metric {
-	case "gpu.util", "gpu.temp", "gpu.fan", "gpu.power", "gpu.mem.used", "gpu.mem.total":
+	case "gpu.util", "gpu.temp", "gpu.mem.temp", "gpu.fan", "gpu.power", "gpu.mem.used", "gpu.mem.total":
 		return true
 	}
 	return false
 }
 
-// clearGpuMetric zeroes the GpuStat field owned by a paused monitor.
+// clearGpuMetric zeroes the GpuStat field owned by a paused monitor and marks
+// it absent, so the views render it as unavailable rather than a real zero.
 func clearGpuMetric(gs *api.GpuStat, metric string) {
+	if gs.Present == nil {
+		gs.Present = make(map[string]bool)
+	}
+	gs.Present[metric] = false
 	switch metric {
 	case "gpu.util":
 		gs.GpuUtilPct = 0
 	case "gpu.temp":
 		gs.TempC = 0
+	case "gpu.mem.temp":
+		gs.VramTempC = 0
 	case "gpu.fan":
 		gs.FanSpeedPct = 0
 	case "gpu.power":

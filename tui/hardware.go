@@ -324,47 +324,68 @@ func barCount(pct float64, width int) int {
 	return bars
 }
 
+// gpuMetricAvailable reports whether gs has a sample for metric. A nil
+// Present set comes from a legacy snapshot, where every field is populated.
+func gpuMetricAvailable(gs *api.GpuStat, metric string) bool {
+	return gs.Present == nil || gs.Present[metric]
+}
+
 func (m *Model) renderGpuStatBlock(gs *api.GpuStat, barW int) string {
 	var b strings.Builder
 
-	memPct := 0.0
-	if gs.MemTotalMB > 0 {
-		memPct = float64(gs.MemUsedMB) / float64(gs.MemTotalMB) * 100
+	tempStr, vramTempStr := "--", "--"
+	if gpuMetricAvailable(gs, "gpu.temp") {
+		tempStr = fmt.Sprintf("%d°C", gs.TempC)
+	}
+	if gpuMetricAvailable(gs, "gpu.mem.temp") {
+		vramTempStr = fmt.Sprintf("%d°C", gs.VramTempC)
 	}
 
 	b.WriteString(fmt.Sprintf("  GPU %d: %s\n", gs.ID, gs.Name))
-	b.WriteString(fmt.Sprintf("    Temp: %d°C (GPU) / %d°C (VRAM)\n", gs.TempC, gs.VramTempC))
+	b.WriteString(fmt.Sprintf("    Temp: %s (GPU) / %s (VRAM)\n", tempStr, vramTempStr))
 
 	// GPU utilization bar
-	gutilBars := barCount(gs.GpuUtilPct, barW)
-	gutilColor := colorStatusReady
-	if gs.GpuUtilPct > 80 {
-		gutilColor = colorStatusError
-	} else if gs.GpuUtilPct > 50 {
-		gutilColor = colorStatusStarting
+	if gpuMetricAvailable(gs, "gpu.util") {
+		gutilBars := barCount(gs.GpuUtilPct, barW)
+		gutilColor := colorStatusReady
+		if gs.GpuUtilPct > 80 {
+			gutilColor = colorStatusError
+		} else if gs.GpuUtilPct > 50 {
+			gutilColor = colorStatusStarting
+		}
+		b.WriteString(fmt.Sprintf("    GPU Util: [%s%s] %s\n",
+			strings.Repeat("█", gutilBars),
+			strings.Repeat(" ", barW-gutilBars),
+			lipgloss.NewStyle().Foreground(lipgloss.Color(gutilColor)).Render(fmt.Sprintf("%.1f%%", gs.GpuUtilPct)),
+		))
+	} else {
+		b.WriteString("    GPU Util: --\n")
 	}
-	b.WriteString(fmt.Sprintf("    GPU Util: [%s%s] %s\n",
-		strings.Repeat("█", gutilBars),
-		strings.Repeat(" ", barW-gutilBars),
-		lipgloss.NewStyle().Foreground(lipgloss.Color(gutilColor)).Render(fmt.Sprintf("%.1f%%", gs.GpuUtilPct)),
-	))
 
 	// VRAM bar
-	vramBars := barCount(memPct, barW)
-	vramColor := colorStatusReady
-	if memPct > 90 {
-		vramColor = colorStatusError
-	} else if memPct > 70 {
-		vramColor = colorStatusStarting
+	if gpuMetricAvailable(gs, "gpu.mem.used") && gpuMetricAvailable(gs, "gpu.mem.total") {
+		memPct := 0.0
+		if gs.MemTotalMB > 0 {
+			memPct = float64(gs.MemUsedMB) / float64(gs.MemTotalMB) * 100
+		}
+		vramBars := barCount(memPct, barW)
+		vramColor := colorStatusReady
+		if memPct > 90 {
+			vramColor = colorStatusError
+		} else if memPct > 70 {
+			vramColor = colorStatusStarting
+		}
+		b.WriteString(fmt.Sprintf("    VRAM:   [%s%s] %s\n",
+			strings.Repeat("█", vramBars),
+			strings.Repeat(" ", barW-vramBars),
+			lipgloss.NewStyle().Foreground(lipgloss.Color(vramColor)).Render(fmt.Sprintf("%d/%d MB (%.1f%%)", gs.MemUsedMB, gs.MemTotalMB, memPct)),
+		))
+	} else {
+		b.WriteString("    VRAM:   --\n")
 	}
-	b.WriteString(fmt.Sprintf("    VRAM:   [%s%s] %s\n",
-		strings.Repeat("█", vramBars),
-		strings.Repeat(" ", barW-vramBars),
-		lipgloss.NewStyle().Foreground(lipgloss.Color(vramColor)).Render(fmt.Sprintf("%d/%d MB (%.1f%%)", gs.MemUsedMB, gs.MemTotalMB, memPct)),
-	))
 
 	// Fan speed
-	if gs.FanSpeedPct > 0 {
+	if gpuMetricAvailable(gs, "gpu.fan") {
 		fanBars := barCount(gs.FanSpeedPct, barW)
 		b.WriteString(fmt.Sprintf("    Fan:    [%s%s] %.1f%%\n",
 			strings.Repeat("█", fanBars),
@@ -374,7 +395,7 @@ func (m *Model) renderGpuStatBlock(gs *api.GpuStat, barW int) string {
 	}
 
 	// Power draw
-	if gs.PowerDrawW > 0 {
+	if gpuMetricAvailable(gs, "gpu.power") {
 		b.WriteString(fmt.Sprintf("    Power:  %.1f W", gs.PowerDrawW))
 		if limit, ok := m.gpuPowerLimit(gs.ID); ok {
 			powerPct := gs.PowerDrawW / float64(limit) * 100

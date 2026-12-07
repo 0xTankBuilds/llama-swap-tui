@@ -87,11 +87,15 @@ func (r *PerformanceResponse) MergeGpuStats(cache map[int]*GpuStat) {
 			gs = &GpuStat{ID: d.Index}
 		}
 		gs.Name = d.Name
+		if gs.Present == nil {
+			gs.Present = make(map[string]bool)
+		}
 		var lastT int64
 		found := false
 		set := func(metric string, fn func(float64)) {
 			if v, t, ok := r.latest(d.ID, metric); ok {
 				fn(v)
+				gs.Present[metric] = true
 				found = true
 				if t > lastT {
 					lastT = t
@@ -100,6 +104,7 @@ func (r *PerformanceResponse) MergeGpuStats(cache map[int]*GpuStat) {
 		}
 		set("gpu.util", func(v float64) { gs.GpuUtilPct = v })
 		set("gpu.temp", func(v float64) { gs.TempC = int(v) })
+		set("gpu.mem.temp", func(v float64) { gs.VramTempC = int(v) })
 		set("gpu.fan", func(v float64) { gs.FanSpeedPct = v })
 		set("gpu.power", func(v float64) { gs.PowerDrawW = v })
 		set("gpu.mem.used", func(v float64) { gs.MemUsedMB = int(v / bytesPerMB) })
