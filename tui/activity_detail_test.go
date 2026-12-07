@@ -303,6 +303,7 @@ func openLongDetail(t *testing.T, m *Model) {
 		output: "smoke test reply",
 	}
 	m.detail.loading = false
+	m.detail.invalidateRender()
 }
 
 func TestActivityDetailOpensAtPanelTop(t *testing.T) {

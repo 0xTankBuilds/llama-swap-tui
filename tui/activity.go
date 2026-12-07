@@ -395,6 +395,7 @@ func (m *Model) applyActivityScroll() {
 	switch {
 	case m.detailScrollToTop && m.detail != nil:
 		m.detailScrollToTop = false
+		m.activityScrollToSelection = false
 		m.vp.SetYOffset(m.activityDetailTop)
 	case m.activityScrollToSelection:
 		m.activityScrollToSelection = false
@@ -420,6 +421,11 @@ func (m *Model) scrollActivityDetail(n int) {
 // selected activity row, or closes it if it is already open for that
 // row. Rows without a capture show a note instead of fetching.
 func (m *Model) toggleActivityDetail() tea.Cmd {
+	// With an SSE error the tab renders the error line instead of the
+	// table, so there is no panel to open.
+	if m.errMsg != "" {
+		return nil
+	}
 	if len(m.activityPage.Data) == 0 || m.activitySelected < 0 || m.activitySelected >= len(m.activityPage.Data) {
 		return nil
 	}

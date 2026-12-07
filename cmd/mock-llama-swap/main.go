@@ -150,9 +150,24 @@ var mockCaptureRespBody = fmt.Sprintf(
 // in mockCaptureRespBody: comfortably more than a 32-row pane.
 const mockCaptureOutputLines = 60
 
-// mockActivityJSON is the one activity row the mock serves: a chat
-// completion with a capture, so the smoke test can open the detail view.
-const mockActivityJSON = `{"data":[{"id":1,"timestamp":"2026-11-27T16:00:00Z","src":"proxy","model":"smoke-gemma","req_path":"/v1/chat/completions","resp_content_type":"application/json","resp_status_code":200,"tokens":{"cache_tokens":0,"draft_tokens":0,"draft_acc_tokens":0,"input_tokens":12,"output_tokens":8,"prompt_per_second":120.5,"tokens_per_second":45.2},"duration_ms":320,"has_capture":true,"capture_id":"26112716-a7Kq"}],"page":1,"limit":50,"total":1,"total_pages":1}`
+// mockActivityJSON is the activity page the mock serves. Row 1 carries the
+// canned capture so the smoke test can open the detail view; the rest are
+// filler so the table overflows the pane, which is what makes the
+// return-to-table scroll after closing the panel observable.
+var mockActivityJSON = func() string {
+	const captureRow = `{"id":1,"timestamp":"2026-11-27T16:00:00Z","src":"proxy","model":"smoke-gemma","req_path":"/v1/chat/completions","resp_content_type":"application/json","resp_status_code":200,"tokens":{"cache_tokens":0,"draft_tokens":0,"draft_acc_tokens":0,"input_tokens":12,"output_tokens":8,"prompt_per_second":120.5,"tokens_per_second":45.2},"duration_ms":320,"has_capture":true,"capture_id":"26112716-a7Kq"}`
+	rows := []string{captureRow}
+	for i := 2; i <= mockActivityRows; i++ {
+		rows = append(rows, fmt.Sprintf(`{"id":%d,"timestamp":"2026-11-27T15:%02d:%02dZ","src":"proxy","model":"smoke-gemma","req_path":"/v1/chat/completions","resp_content_type":"application/json","resp_status_code":200,"tokens":{"cache_tokens":0,"draft_tokens":0,"draft_acc_tokens":0,"input_tokens":12,"output_tokens":8,"prompt_per_second":120.5,"tokens_per_second":45.2},"duration_ms":320,"has_capture":false}`,
+			i, (60-i)/60, (60-i)%60))
+	}
+	return `{"data":[` + strings.Join(rows, ",") + `],"page":1,"limit":50,"total":` +
+		strconv.Itoa(len(rows)) + `,"total_pages":1}`
+}()
+
+// mockActivityRows is the size of the mock activity page: comfortably more
+// rows than a 32-row pane can show.
+const mockActivityRows = 40
 
 // captureHandler serves the canned capture for mockCaptureID and a 404
 // for anything else.

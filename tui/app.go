@@ -1466,7 +1466,7 @@ func (m *Model) renderHelpOverlay() string {
 				"  tab / shift+tab  Next / prev tab\n\n" +
 				"  Activity (2):  j/k select row  enter=details  ←/→ h-scroll\n" +
 				"                  details: j/k or ctrl+j/k scroll  home/end\n" +
-				"                  pgup/pgdn page (rows when closed)\n" +
+				"                  pgup/pgdn page the open detail\n" +
 				"  Models (3):    j/k navigate  l=load  L=name  u=unload  x=cancel\n" +
 				"                  pgup/pgdown scroll activity rows\n" +
 				"  Hardware (4):  j/k scroll  pgup/pgdown pages  r refresh\n" +

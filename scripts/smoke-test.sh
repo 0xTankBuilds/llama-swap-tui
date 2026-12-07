@@ -165,6 +165,7 @@ check "Home returns to the detail top" capture_contains "Input prompt"
 tmux send-keys -t "$SESSION" "Escape"
 sleep 1
 check "detail closes on Esc" capture_lacks "smoke test prompt"
+check "table sections return after Esc" capture_contains "Loaded Models:"
 
 # --- Clean quit ---------------------------------------------------------------
 tmux send-keys -t "$SESSION" "q"

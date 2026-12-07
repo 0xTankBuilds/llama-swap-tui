@@ -110,8 +110,8 @@ export LLAMA_SWAP_URL=http://your-llama-swap-host:8080
 | `k` / `Up` | Select previous row (scroll up while a detail is open) |
 | `Ctrl+J` / `Ctrl+K` | Scroll the open detail one line |
 | `Home` / `End` | Jump to the start / end of the open detail |
-| `PageDown` / `Ctrl+D` | Next page (page down through the open detail) |
-| `PageUp` / `Ctrl+U` | Previous page (page up through the open detail) |
+| `PageDown` / `Ctrl+D` | Page down through the open detail |
+| `PageUp` / `Ctrl+U` | Page up through the open detail |
 | `Enter` | Open / close the capture detail for the selected row |
 | `Esc` | Close the capture detail |
 | `←` / `→` | Horizontal scroll |
