@@ -404,6 +404,99 @@ func TestPerformanceIdlePauseDropsOnlyPausedGpu(t *testing.T) {
 	}
 }
 
+// TestPerformanceIdlePauseKeepsRunningMonitorFieldsOnSameGpu mirrors the
+// supported shared-GPU case: nvidia-smi pauses but lactd still reports the
+// same card. Only nvidia-smi's fields may be cleared; lactd's fresh metrics
+// must survive.
+func TestPerformanceIdlePauseKeepsRunningMonitorFieldsOnSameGpu(t *testing.T) {
+	m := NewModel(api.NewClient("http://unused", http.Header{}), "test")
+	const gpuID = "pci:0000:01:00.0"
+	m.applyPerformance(api.PerformanceResponse{
+		Now:     1796461509764,
+		Devices: []api.PerfDevice{{ID: gpuID, Kind: "gpu", Index: 0, Name: "NVIDIA"}},
+		Series: []api.PerfSeries{
+			{Device: gpuID, Metric: "gpu.util", Source: "nvidia-smi", T: []int64{1796461509764}, V: []float64{89}},
+			{Device: gpuID, Metric: "gpu.temp", Source: "nvidia-smi", T: []int64{1796461509764}, V: []float64{65}},
+		},
+	})
+
+	// nvidia-smi pausing: lactd reports util, while nvidia-smi's last temp
+	// sample is still in the window. util is fresh; temp is not.
+	m.applyPerformance(api.PerformanceResponse{
+		Now:     1796461569764,
+		Devices: []api.PerfDevice{{ID: gpuID, Kind: "gpu", Index: 0, Name: "NVIDIA"}},
+		Series: []api.PerfSeries{
+			{Device: gpuID, Metric: "gpu.util", Source: "lactd", T: []int64{1796461569764}, V: []float64{42}},
+			{Device: gpuID, Metric: "gpu.temp", Source: "nvidia-smi", T: []int64{1796461569764}, V: []float64{70}},
+		},
+		WaitingForModel: []string{"nvidia-smi"},
+	})
+
+	gs := m.gpuStats[0]
+	if gs == nil {
+		t.Fatal("running lactd metrics were dropped with the paused monitor")
+	}
+	if gs.GpuUtilPct != 42 {
+		t.Errorf("lactd util = %v, want 42", gs.GpuUtilPct)
+	}
+	if gs.TempC != 0 {
+		t.Errorf("paused nvidia-smi temp = %v, want cleared", gs.TempC)
+	}
+}
+
+// TestPerformanceStalePausedReplyDoesNotEvictFreshGpu guards overlapping
+// polls: a paused reply issued before a running reply can arrive after it.
+// The late reply must not delete the newer GPU reading (the cursor has moved
+// past it, so it would not be refetched).
+func TestPerformanceStalePausedReplyDoesNotEvictFreshGpu(t *testing.T) {
+	m := NewModel(api.NewClient("http://unused", http.Header{}), "test")
+	var seeded api.PerformanceResponse
+	if err := json.Unmarshal([]byte(seriesPayload), &seeded); err != nil {
+		t.Fatalf("fixture: %v", err)
+	}
+	m.applyPerformance(seeded)
+	gen := m.perfGen
+	const gpuID = "pci:0000:01:00.0"
+
+	// The newer request ran after a model load and merged a fresh reading.
+	running := api.PerformanceResponse{
+		Now:     1796461569764,
+		Devices: []api.PerfDevice{{ID: gpuID, Kind: "gpu", Index: 0, Name: "RTX 3080"}},
+		Series: []api.PerfSeries{
+			{Device: gpuID, Metric: "gpu.util", Source: "nvidia-smi", T: []int64{1796461569764}, V: []float64{42}},
+		},
+	}
+	next, _ := m.Update(PerfFetchedMsg{resp: running, gen: gen, seq: 2})
+	m = next.(*Model)
+	if gs := m.gpuStats[0]; gs == nil || gs.GpuUtilPct != 42 {
+		t.Fatalf("running reply not applied: %+v", gs)
+	}
+
+	// The older request was issued before the load and reports the pause late.
+	paused := api.PerformanceResponse{
+		Now:             1796461569764,
+		WaitingForModel: []string{"nvidia-smi"},
+	}
+	next, _ = m.Update(PerfFetchedMsg{resp: paused, gen: gen, seq: 1})
+	m = next.(*Model)
+	if gs := m.gpuStats[0]; gs == nil || gs.GpuUtilPct != 42 {
+		t.Errorf("stale paused reply evicted the newer GPU reading: %+v", gs)
+	}
+
+	// A reply from a newer request still applies normally.
+	recovered := api.PerformanceResponse{
+		Now:             1796461574764,
+		Devices:         []api.PerfDevice{{ID: gpuID, Kind: "gpu", Index: 0, Name: "RTX 3080"}},
+		Series:          []api.PerfSeries{{Device: gpuID, Metric: "gpu.util", Source: "nvidia-smi", T: []int64{1796461574764}, V: []float64{7}}},
+		WaitingForModel: []string{},
+	}
+	next, _ = m.Update(PerfFetchedMsg{resp: recovered, gen: gen, seq: 3})
+	m = next.(*Model)
+	if gs := m.gpuStats[0]; gs == nil || gs.GpuUtilPct != 7 {
+		t.Errorf("newer reply rejected after stale one: %+v", gs)
+	}
+}
+
 // TestPerformanceDisabledIsSurfaced covers the known gap where a server with
 // performance.disabled: true answered 503 {"enabled": false}: the error was
 // discarded and the UI showed a blank GPU card forever. Now the 503 body is
@@ -723,7 +816,8 @@ func TestPerformanceStaleReplyCannotReviveState(t *testing.T) {
 
 	// A disabled reply lands first and resets the baseline.
 	off := false
-	next, _ := m.Update(PerfFetchedMsg{resp: api.PerformanceResponse{Enabled: &off}, gen: fmA.gen})
+	m.perfFetchSeq++
+	next, _ := m.Update(PerfFetchedMsg{resp: api.PerformanceResponse{Enabled: &off}, gen: fmA.gen, seq: m.perfFetchSeq})
 	m = next.(*Model)
 	if !m.perfDisabled || m.perfCursor != nil {
 		t.Fatal("setup: baseline not reset by disabled reply")
@@ -775,12 +869,13 @@ func TestPerformanceStaleRejectionCannotResetBaseline(t *testing.T) {
 	// rejection issued by the earlier request (stale gen) then arrives and
 	// must not clobber the healthy post-reset state or schedule a refetch.
 	off := false
-	next, _ = m.Update(PerfFetchedMsg{resp: api.PerformanceResponse{Enabled: &off}, gen: fmA.gen})
+	m.perfFetchSeq++
+	next, _ = m.Update(PerfFetchedMsg{resp: api.PerformanceResponse{Enabled: &off}, gen: fmA.gen, seq: m.perfFetchSeq})
 	m = next.(*Model)
 	if m.perfCursor != nil {
 		t.Fatal("setup: baseline not reset")
 	}
-	next, cmd := m.Update(PerfCursorRejectedMsg{gen: fmA.gen})
+	next, cmd := m.Update(PerfCursorRejectedMsg{gen: fmA.gen, seq: fmA.seq})
 	m = next.(*Model)
 	if cmd != nil {
 		t.Error("stale rejection scheduled a refetch")
