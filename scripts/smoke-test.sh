@@ -154,9 +154,18 @@ sleep 2
 check "detail shows input prompt" capture_contains "smoke test prompt"
 check "detail shows output" capture_contains "smoke test reply"
 check "detail shows section labels" capture_contains "Input prompt"
+check "detail tail is below the fold" capture_lacks "smoke output tail"
+tmux send-keys -t "$SESSION" "End"
+sleep 1
+check "End scrolls to the detail tail" capture_contains "smoke output tail"
+check "detail footer shows scroll keys" capture_contains "esc: close"
+tmux send-keys -t "$SESSION" "Home"
+sleep 1
+check "Home returns to the detail top" capture_contains "Input prompt"
 tmux send-keys -t "$SESSION" "Escape"
 sleep 1
 check "detail closes on Esc" capture_lacks "smoke test prompt"
+check "table sections return after Esc" capture_contains "Loaded Models:"
 
 # --- Clean quit ---------------------------------------------------------------
 tmux send-keys -t "$SESSION" "q"

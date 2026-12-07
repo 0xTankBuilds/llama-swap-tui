@@ -30,7 +30,11 @@ func (m *Model) renderActivityView() string {
 	raw := m.renderActivityBody()
 	view := hScrollLines(raw, m.activityOffset(), m.vp.Width)
 	if m.detail != nil {
-		view += hScrollLines(m.renderActivityDetail(), 0, m.vp.Width)
+		// Remember where the panel starts in the viewport: it is
+		// appended after the table, so on open View scrolls its first
+		// line to the top (see applyActivityScroll).
+		m.activityDetailTop = strings.Count(view, "\n")
+		view += m.renderActivityDetail()
 	}
 	return view
 }
@@ -356,23 +360,86 @@ type activityDetail struct {
 	pruned     bool
 	err        string
 	prompts    captureDetail
+	// rendered caches the panel after wrapping and viewport clipping:
+	// a capture can be megabytes, and View re-renders on every keypress
+	// and every 1s tick. renderedWidth keys the cache to the viewport
+	// width it was built for. Callers that change loading/prompts/err
+	// must call invalidateRender.
+	rendered      string
+	renderedWidth int
 }
 
-// closeActivityDetail closes the expanded capture panel, if open.
+// invalidateRender drops the cached panel text after its state changes.
+func (d *activityDetail) invalidateRender() {
+	d.rendered = ""
+	d.renderedWidth = 0
+}
+
+// closeActivityDetail closes the expanded capture panel, if open. View
+// then returns the shared viewport to the table: reading scrolls it far
+// past the panel, and the Activity tab has no scroll-up key of its own.
 func (m *Model) closeActivityDetail() {
+	if m.detail == nil {
+		return
+	}
 	m.detail = nil
+	m.detailScrollToTop = false
+	m.activityDetailTop = 0
+	m.activityScrollToSelection = true
+}
+
+// applyActivityScroll applies a scroll requested by the last activity state
+// change. It runs after the viewport content has been set, because setting
+// content clamps an offset that points past it.
+func (m *Model) applyActivityScroll() {
+	// While an SSE error replaces the tab content there is no panel to
+	// scroll to and no table to return to: keep the request pending so
+	// it applies to the real content once the stream recovers. A reply
+	// that arrives during the outage must not spend the jump on the
+	// error line.
+	if m.errMsg != "" {
+		return
+	}
+	switch {
+	case m.detailScrollToTop && m.detail != nil:
+		m.detailScrollToTop = false
+		m.activityScrollToSelection = false
+		m.vp.SetYOffset(m.activityDetailTop)
+	case m.activityScrollToSelection:
+		m.activityScrollToSelection = false
+		// Start from the top so the sections above the table are
+		// visible again, then scroll only if the selected row is
+		// below the fold.
+		m.vp.SetYOffset(0)
+		m.ensureActivitySelectedVisible()
+	}
+}
+
+// scrollActivityDetail moves the open capture panel by n lines (negative
+// scrolls up). The panel shares the viewport with the activity table, so
+// this scrolls past the table into the captured prompt and output.
+func (m *Model) scrollActivityDetail(n int) {
+	if m.detail == nil {
+		return
+	}
+	m.vp.SetYOffset(m.vp.YOffset + n)
 }
 
 // toggleActivityDetail opens the expanded capture panel for the
 // selected activity row, or closes it if it is already open for that
 // row. Rows without a capture show a note instead of fetching.
 func (m *Model) toggleActivityDetail() tea.Cmd {
+	// With an SSE error the tab renders the error line instead of the
+	// table, so there is no panel to open.
+	if m.errMsg != "" {
+		return nil
+	}
 	if len(m.activityPage.Data) == 0 || m.activitySelected < 0 || m.activitySelected >= len(m.activityPage.Data) {
 		return nil
 	}
 	entry := m.activityPage.Data[m.activitySelected]
 	if m.detail != nil && m.detail.entryID == entry.ID {
-		m.detail = nil
+		m.closeActivityDetail()
 		return nil
 	}
 	d := &activityDetail{
@@ -382,6 +449,7 @@ func (m *Model) toggleActivityDetail() tea.Cmd {
 		time:      entry.Timestamp.Local().Format("15:04:05"),
 	}
 	m.detail = d
+	m.detailScrollToTop = true
 	if !entry.HasCapture || entry.CaptureID == "" {
 		d.noCapture = true
 		return nil
@@ -470,14 +538,22 @@ func (m *Model) syncDetailWithPage() {
 			return
 		}
 	}
-	m.detail = nil
+	// The entry fell off the page: close, but clamp first so the
+	// scroll-back lands on a row that exists.
+	m.clampActivitySelected()
+	m.closeActivityDetail()
 }
 
 // renderActivityDetail renders the expanded capture panel for the
 // selected activity row: input prompt and output, wrapped to the
 // viewport width so long prompts stay readable without h-scrolling.
+// The result is cached (see activityDetail.rendered).
 func (m *Model) renderActivityDetail() string {
 	d := m.detail
+	if d.rendered != "" && d.renderedWidth == m.vp.Width {
+		return d.rendered
+	}
+	width := m.detailWidth()
 	var b strings.Builder
 	header := fmt.Sprintf("  ── Request #%d · %s · %s ──", d.entryID, d.model, d.time)
 	b.WriteString(lipgloss.NewStyle().
@@ -501,17 +577,22 @@ func (m *Model) renderActivityDetail() string {
 			Render("  Could not load capture: " + d.err))
 		b.WriteString("\n")
 	default:
-		writeDetailSection(&b, "Input prompt", d.prompts.input, m.detailWidth())
+		writeDetailSection(&b, "Input prompt", d.prompts.input, width)
 		if d.prompts.reasoning != "" {
-			writeDetailSection(&b, "Reasoning", d.prompts.reasoning, m.detailWidth())
+			writeDetailSection(&b, "Reasoning", d.prompts.reasoning, width)
 		}
-		writeDetailSection(&b, "Output", d.prompts.output, m.detailWidth())
+		writeDetailSection(&b, "Output", d.prompts.output, width)
 	}
 	b.WriteString(lipgloss.NewStyle().
 		Foreground(lipgloss.Color(colorTextTertiary)).
-		Render("  (esc to close)"))
+		Render("  (j/k: scroll · pgup/pgdn: page · home/end · esc: close)"))
 	b.WriteString("\n")
-	return b.String()
+	// The panel is wrapped to the viewport width, so clipping it is a
+	// safety net for oversized graphemes only; cache it together with
+	// the wrap. Its horizontal offset is always 0.
+	d.rendered = hScrollLines(b.String(), 0, m.vp.Width)
+	d.renderedWidth = m.vp.Width
+	return d.rendered
 }
 
 // stripControlChars removes C0 and C1 control bytes (and DEL) from s so

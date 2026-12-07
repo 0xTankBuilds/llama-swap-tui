@@ -137,12 +137,44 @@ const mockCaptureID = "26112716-a7Kq"
 // completion whose prompt the smoke test asserts on.
 const mockCaptureReqBody = `{"model":"smoke-gemma","messages":[{"role":"user","content":"smoke test prompt"}],"stream":false}`
 
-// mockCaptureRespBody is the response body of the canned capture.
-const mockCaptureRespBody = `{"id":"chatcmpl-smoke","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"smoke test reply"},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":8,"total_tokens":20}}`
+// mockCaptureRespBody is the response body of the canned capture. The
+// output runs for mockCaptureOutputLines lines so the detail panel
+// overflows the smoke-test viewport and the script can assert that
+// End/Home really scroll it.
+var mockCaptureRespBody = fmt.Sprintf(
+	`{"id":"chatcmpl-smoke","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"smoke test reply\n%ssmoke output tail"},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":8,"total_tokens":20}}`,
+	strings.Repeat(`filler output line\n`, mockCaptureOutputLines),
+)
 
-// mockActivityJSON is the one activity row the mock serves: a chat
-// completion with a capture, so the smoke test can open the detail view.
-const mockActivityJSON = `{"data":[{"id":1,"timestamp":"2026-11-27T16:00:00Z","src":"proxy","model":"smoke-gemma","req_path":"/v1/chat/completions","resp_content_type":"application/json","resp_status_code":200,"tokens":{"cache_tokens":0,"draft_tokens":0,"draft_acc_tokens":0,"input_tokens":12,"output_tokens":8,"prompt_per_second":120.5,"tokens_per_second":45.2},"duration_ms":320,"has_capture":true,"capture_id":"26112716-a7Kq"}],"page":1,"limit":50,"total":1,"total_pages":1}`
+// mockCaptureOutputLines is how many filler lines precede the tail marker
+// in mockCaptureRespBody: comfortably more than a 32-row pane.
+const mockCaptureOutputLines = 60
+
+// mockActivityJSON is the activity page the mock serves. Row 1 carries the
+// canned capture so the smoke test can open the detail view; the rest are
+// filler so the table overflows the pane, which is what makes the
+// return-to-table scroll after closing the panel observable.
+var mockActivityJSON = func() string {
+	base := time.Date(2026, 11, 27, 16, 0, 0, 0, time.UTC)
+	row := func(id int, ts time.Time, hasCapture bool) string {
+		capture := `"has_capture":false`
+		if hasCapture {
+			capture = `"has_capture":true,"capture_id":"26112716-a7Kq"`
+		}
+		return fmt.Sprintf(`{"id":%d,"timestamp":"%s","src":"proxy","model":"smoke-gemma","req_path":"/v1/chat/completions","resp_content_type":"application/json","resp_status_code":200,"tokens":{"cache_tokens":0,"draft_tokens":0,"draft_acc_tokens":0,"input_tokens":12,"output_tokens":8,"prompt_per_second":120.5,"tokens_per_second":45.2},"duration_ms":320,%s}`,
+			id, ts.Format(time.RFC3339), capture)
+	}
+	rows := []string{row(1, base, true)}
+	for i := 2; i <= mockActivityRows; i++ {
+		rows = append(rows, row(i, base.Add(-time.Duration(i-1)*time.Minute), false))
+	}
+	return `{"data":[` + strings.Join(rows, ",") + `],"page":1,"limit":50,"total":` +
+		strconv.Itoa(len(rows)) + `,"total_pages":1}`
+}()
+
+// mockActivityRows is the size of the mock activity page: comfortably more
+// rows than a 32-row pane can show.
+const mockActivityRows = 40
 
 // captureHandler serves the canned capture for mockCaptureID and a 404
 // for anything else.
