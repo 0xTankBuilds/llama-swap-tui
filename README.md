@@ -2,7 +2,7 @@
 
 A terminal UI (TUI) for [llama-swap](https://github.com/mostlygeek/llama-swap) — monitor model swaps, request activity, hardware stats, in-flight requests, GPU metrics, and more from your terminal.
 
-![llama-swap-tui](https://img.shields.io/badge/go-1.24+-blue)
+![llama-swap-tui](https://img.shields.io/badge/go-1.26+-blue)
 ![llama-swap-tui](https://img.shields.io/badge/license-MIT-green)
 
 ## Features
@@ -49,7 +49,7 @@ Live streaming logs with source filtering and auto-scroll.
 
 ### Prerequisites
 
-- [Go 1.24.2](https://go.dev/dl/) or later
+- [Go 1.26.0](https://go.dev/dl/) or later
 - A running [llama-swap](https://github.com/mostlygeek/llama-swap) instance
 
 ### Download a release
