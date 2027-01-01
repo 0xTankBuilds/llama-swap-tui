@@ -4,7 +4,7 @@
 
 ## OVERVIEW
 Project: **llama-swap-tui**
-Stack: Go 1.24.2 · Bubbletea (Charm) · Lipgloss · Bubbles
+Stack: Go 1.26.0 · Bubbletea (Charm) · Lipgloss · Bubbles
 
 A terminal UI (TUI) for [llama-swap](https://github.com/mostlygeek/llama-swap) — monitor model swaps, request activity, hardware stats, in-flight requests, GPU metrics, and more from your terminal.
 
@@ -52,7 +52,7 @@ llama-swap-tui/
 CI runs on PRs to master via `.github/workflows/ci.yml` (format check, `go vet`, `go build`, `go test -v`, a smoke test that boots the binary against a mock server, and a golangci-lint job — see LINT below). Tagged releases (`v*.*.*`) publish binaries via `.github/workflows/release.yml` (GoReleaser). Weekly releases are tagged automatically by `.github/workflows/auto-tag.yml` (see AUTO-TAGGING below).
 
 ## CODING STANDARDS
-*   **Language**: Go 1.24.2. Standard library imports first, then third-party, then project-local (`llama-swap-tui/api`, `llama-swap-tui/tui`).
+*   **Language**: Go 1.26.0. Standard library imports first, then third-party, then project-local (`llama-swap-tui/api`, `llama-swap-tui/tui`).
 *   **Style**: Bubbletea MVU pattern (Model-View-Update). Each tab is a separate file. Messages (types implementing `bubbletea.Message`) carry data between goroutines and the update loop.
 *   **Formatting**: Standard `go fmt` / `gofmt`. No external linter/formatter configured.
 *   **Naming**: `NewModel`, `renderActivityView`, `fetchPerformance` — verb-noun for functions; PascalCase for exported types/functions; camelCase for unexported.
